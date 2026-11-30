@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::{
     CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
@@ -72,11 +72,14 @@ const TIMER_SETTLE: usize = 2;
 const TIMER_TUCK: usize = 3;
 /// Removes icons that have finished shrinking away.
 const TIMER_CLEAR: usize = 4;
+/// Hands idle memory back to Windows once the dock has been left alone.
+const TIMER_REST: usize = 5;
 
 const LOOK_AFTER: u32 = 150;
 const SETTLE_AFTER: u32 = 320;
 const TUCK_AFTER: u32 = 700;
 const CLEAR_AFTER: u32 = 400;
+const REST_AFTER: u32 = 5000;
 /// How long an icon may jump while its app has not opened a window.
 const LONGEST_START: Duration = Duration::from_secs(9);
 
@@ -282,6 +285,7 @@ pub fn run() -> Result<()> {
             SetTimer(Some(hwnd), TIMER_TUCK, TUCK_AFTER, None);
         }
         DOCK.set(Some(dock));
+        SetTimer(Some(hwnd), TIMER_REST, REST_AFTER, None);
 
         let _ = RegisterShellHookWindow(hwnd);
         add_tray_icon(hwnd);
@@ -624,6 +628,7 @@ impl Dock {
         tried(self.scene.name(None));
         tried(self.scene.swell(false));
         SetTimer(Some(self.hwnd), TIMER_SETTLE, SETTLE_AFTER, None);
+        SetTimer(Some(self.hwnd), TIMER_REST, REST_AFTER, None);
         if self.settings.hiding {
             SetTimer(Some(self.hwnd), TIMER_TUCK, TUCK_AFTER, None);
         }
@@ -834,6 +839,7 @@ impl Dock {
                 match wparam.0 {
                     TIMER_LOOK => {
                         self.look(true);
+                        SetTimer(Some(self.hwnd), TIMER_REST, REST_AFTER, None);
                         if !self.starting.is_empty() {
                             SetTimer(Some(self.hwnd), TIMER_LOOK, 1000, None);
                         } else if !self.inside {
@@ -849,6 +855,14 @@ impl Dock {
                         }
                     }
                     TIMER_CLEAR => tried(self.scene.clear_away()),
+                    // Most of what the dock loaded to build itself is not
+                    // needed again until something changes; Windows may
+                    // have that memory back meanwhile.
+                    TIMER_REST => {
+                        if !self.inside && self.starting.is_empty() {
+                            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+                        }
+                    }
                     _ => {}
                 }
             }

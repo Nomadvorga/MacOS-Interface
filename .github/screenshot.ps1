@@ -1,33 +1,24 @@
-# Runs the dock over a colourful window with an app open, moves the pointer
-# over it, and saves pictures of the screen in shots\. Fails if the dock did
-# not stay running or left a note about something going wrong.
+# Runs the dock on this machine the way a person would use it: over a
+# colourful window with an app open, pointing at it, clicking, opening its
+# menu, then again with other settings. Saves pictures of the screen in
+# shots\ and fails if the dock quit, hung or left a note about an error.
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -Namespace Native -Name Win -MemberDefinition @'
+[DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string kind, string title);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int size);
+'@
 $program = 'target\release\beautiful-taskbar.exe'
 $notes = 'target\release\beautiful-taskbar-error.txt'
+$choices = 'HKCU:\Software\BeautifulTaskbar'
+$theme = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
 $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$middle = [int]($screen.Width / 2)
+$script:failed = $false
 New-Item -ItemType Directory -Force shots | Out-Null
 Write-Output "Windows $([Environment]::OSVersion.Version), screen $($screen.Width) x $($screen.Height), graphics: $((Get-CimInstance Win32_VideoController).Name -join ', ')"
-
-$picture = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
-$paint = [System.Drawing.Graphics]::FromImage($picture)
-$colours = 'Crimson', 'Orange', 'Gold', 'SeaGreen', 'DodgerBlue', 'MediumPurple', 'White', 'Black'
-for ($x = 0; $x -lt $screen.Width; $x += 40) {
-    $colour = [System.Drawing.Color]::FromName($colours[($x / 40) % $colours.Count])
-    $paint.FillRectangle((New-Object System.Drawing.SolidBrush $colour), $x, 0, 40, $screen.Height)
-}
-$font = New-Object System.Drawing.Font 'Segoe UI', 20
-for ($y = 0; $y -lt $screen.Height; $y += 34) {
-    $paint.DrawString('Beautiful Taskbar 0123456789 the quick brown fox jumps over the lazy dog', $font, [System.Drawing.Brushes]::Black, 10, $y)
-}
-
-# Not quite the whole screen: the dock steps aside for full-screen windows.
-$behind = New-Object System.Windows.Forms.Form
-$behind.Text = 'Stripes'
-$behind.FormBorderStyle = 'None'
-$behind.StartPosition = 'Manual'
-$behind.Bounds = New-Object System.Drawing.Rectangle 0, 4, $screen.Width, ($screen.Height - 4)
-$behind.BackgroundImage = $picture
-$behind.Show()
 
 function Wait($seconds) {
     for ($wait = 0; $wait -lt $seconds * 10; $wait++) {
@@ -42,52 +33,164 @@ function Shot($name) {
 }
 function Point($x, $y) {
     [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point $x, $y
+    Wait 1
+}
+function Click($down, $up) {
+    [Native.Win]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
+    Wait 0.1
+    [Native.Win]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+}
+function Front {
+    $title = New-Object System.Text.StringBuilder 200
+    [Native.Win]::GetWindowText([Native.Win]::GetForegroundWindow(), $title, 200) | Out-Null
+    $title.ToString()
+}
+# What a person would notice about the desktop around the dock.
+function Desktop($when) {
+    $bar = [Native.Win]::FindWindow('Shell_TrayWnd', $null)
+    $taskbar = if ($bar -eq [IntPtr]::Zero) { 'missing' } elseif ([Native.Win]::IsWindowVisible($bar)) { 'shown' } else { 'hidden' }
+    $free = [System.Windows.Forms.SystemInformation]::WorkingArea
+    Write-Output "${when}: Windows taskbar $taskbar, room for windows $($free.Width) x $($free.Height), in front: $(Front)"
+}
+function Start-Dock {
+    $script:dock = Start-Process -FilePath $program -PassThru
+    Wait 4
+}
+function Stop-Dock($what) {
+    if ($script:dock.HasExited) {
+        Write-Output "${what}: the dock quit by itself with code $($script:dock.ExitCode)"
+        $script:failed = $true
+    } else {
+        # Asked to quit, it must put the Windows taskbar back and go.
+        Start-Process -FilePath $program -ArgumentList '--quit' -Wait
+        if (-not $script:dock.WaitForExit(5000)) {
+            Write-Output "${what}: the dock did not quit when asked"
+            $script:dock.Kill()
+            $script:failed = $true
+        }
+    }
+    if (Test-Path $notes) {
+        Write-Output "${what}: the dock left these notes:"
+        Get-Content $notes
+        Remove-Item $notes
+        $script:failed = $true
+    }
+    Wait 1
 }
 
+$picture = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+$paint = [System.Drawing.Graphics]::FromImage($picture)
+$colours = 'Crimson', 'Orange', 'Gold', 'SeaGreen', 'DodgerBlue', 'MediumPurple', 'White', 'Black'
+for ($x = 0; $x -lt $screen.Width; $x += 40) {
+    $colour = [System.Drawing.Color]::FromName($colours[($x / 40) % $colours.Count])
+    $paint.FillRectangle((New-Object System.Drawing.SolidBrush $colour), $x, 0, 40, $screen.Height)
+}
+$font = New-Object System.Drawing.Font 'Segoe UI', 20
+for ($y = 0; $y -lt $screen.Height; $y += 34) {
+    $paint.DrawString('Beautiful Taskbar 0123456789 the quick brown fox jumps over the lazy dog', $font, [System.Drawing.Brushes]::Black, 10, $y)
+}
+# Not quite the whole screen: the dock steps aside for full-screen windows.
+$behind = New-Object System.Windows.Forms.Form
+$behind.Text = 'Stripes'
+$behind.FormBorderStyle = 'None'
+$behind.StartPosition = 'Manual'
+$behind.Bounds = New-Object System.Drawing.Rectangle 0, 4, $screen.Width, ($screen.Height - 4)
+$behind.BackgroundImage = $picture
+$behind.Show()
 $notepad = Start-Process notepad -PassThru
 Wait 2
 Point 5 5
-$dock = Start-Process -FilePath $program -PassThru
-Wait 5
-Shot '1-rest'
 
-$middle = [int]($screen.Width / 2)
+# 1. As it comes: the dock in place of the Windows taskbar.
+Remove-Item $choices -Recurse -ErrorAction SilentlyContinue
+Desktop 'before the dock'
+Start-Dock
+Desktop 'with the dock'
+Shot '01-rest'
 $row = $screen.Height - 40
 Point $middle $row
-Wait 1
-Shot '2-pointer-in-the-middle'
-Point ($middle - 90) $row
-Wait 1
-Shot '3-pointer-left'
+Shot '02-pointer-on-notepad'
+Point ($middle - 64) $row
+Shot '03-pointer-on-edge'
 Point 5 5
+Shot '04-pointer-away'
+
+# Notepad is in front, so a click on its icon puts it away and the next
+# click brings it back.
+Point $middle $row
+Click 2 4
 Wait 1
-Shot '4-pointer-away'
+Desktop 'after a click on Notepad'
+Shot '05-notepad-put-away'
+Click 2 4
+Wait 1
+Desktop 'after a second click'
 
-$failed = $false
-if ($dock.HasExited) {
-    Write-Output "the dock quit with code $($dock.ExitCode)"
-    $failed = $true
-} else {
-    $dock.Refresh()
-    Write-Output ('after 9 seconds: {0:N1} MB of memory, {1:N0} ms of processor time' -f ($dock.WorkingSet64 / 1MB), $dock.TotalProcessorTime.TotalMilliseconds)
-    $before = $dock.TotalProcessorTime.TotalMilliseconds
-    Wait 5
-    $dock.Refresh()
-    Write-Output ('5 idle seconds took {0:N0} ms of processor time' -f ($dock.TotalProcessorTime.TotalMilliseconds - $before))
+# Right button: the menu. Escape closes it.
+Point ($middle - 64) $row
+Click 8 16
+Wait 1
+Shot '06-menu'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Wait 1
 
-    # Asked to quit, it must put the Windows taskbar back and go.
-    Start-Process -FilePath $program -ArgumentList '--quit' -Wait
-    if (-not $dock.WaitForExit(5000)) {
-        Write-Output 'the dock did not quit when asked'
-        $dock.Kill()
-        $failed = $true
-    }
-}
-if (Test-Path $notes) {
-    Write-Output 'the dock left these notes:'
-    Get-Content $notes
-    $failed = $true
-}
-Write-Output "kept in the dock: $((Get-ItemProperty 'HKCU:\Software\BeautifulTaskbar' -ErrorAction SilentlyContinue).Pins -join ' | ')"
+# A click on an app that is not open starts it; its icon jumps meanwhile.
+Click 2 4
+Wait 0.3
+Shot '07-edge-starting'
+Wait 8
+Point 5 5
+Shot '08-edge-open'
+Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Wait 3
+Shot '09-edge-closed'
+
+$script:dock.Refresh()
+Write-Output ('so far: {0:N1} MB of memory, {1:N0} ms of processor time' -f ($script:dock.WorkingSet64 / 1MB), $script:dock.TotalProcessorTime.TotalMilliseconds)
+$before = $script:dock.TotalProcessorTime.TotalMilliseconds
+Wait 8
+$script:dock.Refresh()
+Write-Output ('8 idle seconds: {0:N0} ms of processor time, {1:N1} MB of memory afterwards' -f ($script:dock.TotalProcessorTime.TotalMilliseconds - $before), ($script:dock.WorkingSet64 / 1MB))
+Write-Output "kept in the dock: $((Get-ItemProperty $choices -ErrorAction SilentlyContinue).Pins -join ' | ')"
+Stop-Dock 'first run'
+Desktop 'after quitting'
+
+# 2. Large icons, most magnification, tinted glass, the other Windows look,
+# and the Windows taskbar left alone.
+$light = (Get-ItemProperty $theme -ErrorAction SilentlyContinue).SystemUsesLightTheme
+Set-ItemProperty $theme SystemUsesLightTheme ([int](-not $light)) -Type DWord
+Set-ItemProperty $choices Size 2 -Type DWord
+Set-ItemProperty $choices Magnify 3 -Type DWord
+Set-ItemProperty $choices Glass 2 -Type DWord
+Set-ItemProperty $choices Replace 0 -Type DWord
+Start-Dock
+Desktop 'beside the Windows taskbar'
+Shot '10-large-other-look'
+Point $middle ($screen.Height - 100)
+Shot '11-large-pointer'
+Point 5 5
+Stop-Dock 'second run'
+Set-ItemProperty $theme SystemUsesLightTheme ([int]$light) -Type DWord
+
+# 3. Small icons, no magnification, clear glass, and hiding: the dock slides
+# away until the pointer touches the bottom of the screen.
+Set-ItemProperty $choices Size 0 -Type DWord
+Set-ItemProperty $choices Magnify 0 -Type DWord
+Set-ItemProperty $choices Glass 0 -Type DWord
+Set-ItemProperty $choices Replace 1 -Type DWord
+Set-ItemProperty $choices Hiding 1 -Type DWord
+Start-Dock
+Desktop 'with a hiding dock'
+Shot '12-hidden'
+Point $middle ($screen.Height - 1)
+Shot '13-back'
+Point $middle ($screen.Height - 30)
+Shot '14-small-pointer'
+Point 5 5
+Wait 2
+Shot '15-hidden-again'
+Stop-Dock 'third run'
+Desktop 'at the end'
+
 if (-not $notepad.HasExited) { $notepad.Kill() }
-if ($failed) { exit 1 }
+if ($script:failed) { exit 1 }
