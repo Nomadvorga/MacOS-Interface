@@ -1348,6 +1348,13 @@ unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
         Then::Menu(menu, below) => {
             let mut cursor = POINT::default();
             let _ = GetCursorPos(&mut cursor);
+            if below {
+                // The menu bar's menus hang from its lower edge.
+                let bar = with_dock(|dock| dock.bar.as_ref().and_then(|bar| bar.place())).flatten();
+                if let Some(bar) = bar {
+                    cursor.y = bar.bottom;
+                }
+            }
             // Without this the menu does not close when the user clicks
             // elsewhere.
             let before = GetForegroundWindow();
