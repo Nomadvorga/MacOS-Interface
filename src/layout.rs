@@ -58,6 +58,8 @@ pub struct Plan {
     pub jump: f32,
     /// Space between the glass and the screen edge.
     pub lift: f32,
+    /// How far the shadow around the glass reaches.
+    pub shadow: f32,
     pub line: f32,
 }
 
@@ -79,6 +81,7 @@ const DOT: f32 = 4.0;
 const LABEL_HEIGHT: f32 = 26.0;
 const LABEL_GAP: f32 = 12.0;
 const HEADROOM: f32 = 4.0;
+const SHADOW: f32 = 14.0;
 
 /// Lays out a dock for these items on a screen `width` pixels wide. Icons
 /// shrink when the swollen row would not fit, as they do on a Mac.
@@ -154,6 +157,7 @@ fn lay_out(width: f32, icon: f32, style: Style, kinds: &[Kind]) -> Plan {
         label_height,
         jump,
         lift,
+        shadow: (SHADOW * scale).round(),
         line,
     }
 }
@@ -188,13 +192,14 @@ impl Plan {
         x >= self.pill.left && x < self.pill.left + self.pill.width && y >= self.pill_top
     }
 
-    /// The part of the window that takes clicks while the dock is at rest:
-    /// left, top, right, bottom.
+    /// The part of the window that is shown, and takes clicks, while the
+    /// dock is at rest: the glass and the shadow around it. Left, top,
+    /// right, bottom.
     pub fn rest(&self) -> (i32, i32, i32, i32) {
         (
-            self.pill.left as i32,
-            self.pill_top as i32,
-            (self.pill.left + self.pill.width) as i32,
+            (self.pill.left - self.shadow) as i32,
+            (self.pill_top - self.shadow / 2.0) as i32,
+            (self.pill.left + self.pill.width + self.shadow) as i32,
             self.height as i32,
         )
     }

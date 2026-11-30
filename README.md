@@ -3,17 +3,22 @@
 A macOS-style Liquid Glass dock for Windows, written in Rust. It stands in
 for the Windows taskbar.
 
-- Your pinned apps, the open apps with a dot under them, a Start tile and
-  the Recycle Bin.
-- Magnification that follows the pointer, name labels, the launch bounce,
-  icons that slide in and out as apps open and close.
-- Hides the Windows taskbar, keeps other windows off the dock's strip of the
-  screen, and steps aside for full-screen games and films.
-- Follows Windows' light and dark look.
+- **Dock**: your pinned apps, the open apps with a dot under them, a Start
+  tile and the Recycle Bin. Magnification that follows the pointer, name
+  labels, the launch bounce, icons that slide in and out as apps open and
+  close. Drag an icon to move it; it stays where you put it.
+- **Menu bar** along the top: the Windows mark with a system menu, the name
+  of the app in front, the notification area's icons (OBS, Telegram,
+  Discord and the like), a Control Centre button and the clock.
+- **Liquid Glass**: the blurred screen behind, lit along its edge like a
+  thick pane, with a soft shadow under it. Light and dark follow Windows.
+- Hides the Windows taskbar, keeps other windows off the dock and the menu
+  bar, and steps aside for full-screen games and films.
 
 Windows' own compositor draws the glass and runs every motion at the
 screen's refresh rate. The program only tells it where the pointer is, and
-sleeps whenever nothing changes: no timers, no redraw loop.
+sleeps whenever nothing changes: no redraw loop, and one wake-up a minute
+for the clock.
 
 ## Get it
 
@@ -26,19 +31,19 @@ Windows 11.
 | | |
 |---|---|
 | Click an icon | Opens the app, or brings it to the front. A click on the app in front goes on to its next window, or puts its only window away. |
-| Right-click an icon | Open, Keep in Dock, Close. |
-| Right-click anywhere on the dock, or its icon in the notification area | Settings, below, and Quit. |
+| Right-click an icon | Its windows, to pick one; New Window; Keep in Dock; Close. |
+| Drag an icon | Moves it along the dock and keeps it there. |
+| Right-click anywhere on the dock | Turn Hiding On, Turn Magnification On, Dock Settings…, Task Manager, Quit. |
+| The Windows mark in the menu bar | About This PC, System Settings, Dock Settings, Task Manager, Lock Screen, Sign Out, Restart, Shut Down. |
+| The app's name in the menu bar | Hide or quit the app in front. |
+| An icon in the menu bar | Left and right clicks go to its program, as in the notification area. |
+| The switches and the clock | Windows' quick settings, and its notifications with the calendar. |
 
-Settings:
-
-- **Turn Hiding On**: the dock slides away until the pointer touches the
-  bottom of the screen.
-- **Magnification**: Off, Small, Medium, Large.
-- **Size**: Small, Medium, Large.
-- **Glass**: Clear, Regular, Tinted.
-- **Hide the Windows Taskbar**: switch it off to get the taskbar back, for
-  the clock and the notification area; the dock then sits above it.
-- **Start with Windows**.
+**Dock Settings** has sliders for Size, Magnification and Liquid Glass
+(clear to tinted), and switches for hiding the dock, the launch bounce, the
+dots under open apps, the menu bar, the notification-area icons, hiding the
+Windows taskbar and starting with Windows. Everything takes effect as you
+move it.
 
 Quitting puts the Windows taskbar back. So does `beautiful-taskbar.exe
 --quit` from anywhere. If the dock is ever killed while the taskbar is
@@ -50,12 +55,17 @@ program's memory.
 
 ## Not there yet
 
-- Dragging icons to reorder them, and the genie effect when a window is
-  put away.
-- The dock on the left or right edge, and on more than the main screen.
+- True refraction. Windows hands a program what is behind its window
+  already blurred, and bending it like a lens would mean recording the
+  screen all the time, which costs the graphics card. The glass is lit and
+  shaded instead.
+- The front app's own menus (File, Edit, …) in the menu bar, the genie
+  effect, the dock on the left or right edge, more than the main screen.
+- A program running as administrator cannot be switched to or closed by the
+  dock unless the dock runs as administrator too; Windows forbids it.
 - A pinned shortcut that starts its app through a separate launcher program
   is not recognised as that app's windows, so the open app shows as a second
-  icon.
+  icon. Drag that one where you want it and unpin the shortcut.
 
 ## Build
 

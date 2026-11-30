@@ -16,8 +16,8 @@ use windows::Foundation::TimeSpan;
 use windows::UI::Color;
 use windows::UI::Composition::{
     AnimationIterationBehavior, CompositionEasingFunction, CompositionPropertySet,
-    CompositionSurfaceBrush, Compositor, ContainerVisual, ExpressionAnimation, SpriteVisual,
-    Visual,
+    CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, ExpressionAnimation,
+    SpriteVisual, Visual,
 };
 use windows_numerics::{Vector2, Vector3};
 
@@ -25,6 +25,7 @@ use crate::apps;
 use crate::draw::{Painter, Pixels};
 use crate::glass::Glass;
 use crate::layout::Plan;
+use crate::shade;
 
 /// Lengths of the motions, in units of 100 nanoseconds.
 const SWELL: i64 = 1_600_000;
@@ -86,6 +87,8 @@ pub struct Scene {
     /// Everything; slides down when the dock hides.
     dock: ContainerVisual,
     glass: Glass,
+    /// The shadow around the glass.
+    shadow: SpriteVisual,
     /// The glass's resting place.
     pane: CompositionPropertySet,
     /// `p`, the pointer, and `a`, how far the row is swollen.
@@ -129,6 +132,7 @@ impl Scene {
         let dock = compositor.CreateContainerVisual()?;
         let glass = Glass::new(compositor)?;
         glass.look(look.dark, look.glass)?;
+        let shadow = compositor.CreateSpriteVisual()?;
         let items = compositor.CreateContainerVisual()?;
         let label = compositor.CreateSpriteVisual()?;
         label.SetOpacity(0.0)?;
@@ -138,6 +142,7 @@ impl Scene {
 
         root.Children()?.InsertAtTop(&dock)?;
         let layers = dock.Children()?;
+        layers.InsertAtTop(&shadow)?;
         layers.InsertAtTop(glass.visual())?;
         layers.InsertAtTop(&items)?;
         layers.InsertAtTop(&label)?;
@@ -158,6 +163,7 @@ impl Scene {
             root,
             dock,
             glass,
+            shadow,
             pane,
             state,
             items,
@@ -328,18 +334,29 @@ impl Scene {
 
     /// Fits the glass to a plan with new sizes.
     unsafe fn frame(&mut self, plan: &Plan) -> Result<()> {
-        let thick = self.glass.shape(plan.radius, self.look.scale)?;
+        self.glass.shape(&self.painter, plan.radius, self.look.scale, self.look.dark)?;
         let left = warp("tile.x");
         let right = warp("(tile.x + tile.w)");
-        let tall = [("tall", plan.pill_height), ("thick", thick), ("top", plan.pill_top)];
+        let tall = [("tall", plan.pill_height), ("shade", plan.shadow), ("top", plan.pill_top)];
         let size = format!("Vector2({right} - {left}, tall)");
-        let inner = format!("Vector2({right} - {left} - thick, tall - thick)");
+
+        // The shadow lies around the glass and follows it.
+        let dark = shade::shadow(plan.radius, plan.shadow);
+        let picture = self.painter.icon(&dark, dark.width as f32)?;
+        picture.SetStretch(CompositionStretch::Fill)?;
+        let stretched = self.compositor.CreateNineGridBrush()?;
+        stretched.SetSource(&picture)?;
+        stretched.SetInsets((plan.radius + plan.shadow).ceil())?;
+        self.shadow.SetBrush(&stretched)?;
+        let around = format!("Vector3({left} - shade, top - shade, 0)");
+        let larger = format!("Vector2({right} - {left} + 2 * shade, tall + 2 * shade)");
+        self.shadow.StartAnimation(h!("Offset"), &self.formula(&around, &self.pane, plan, &tall)?)?;
+        self.shadow.StartAnimation(h!("Size"), &self.formula(&larger, &self.pane, plan, &tall)?)?;
 
         let pane = self.glass.visual();
         pane.StartAnimation(h!("Offset"), &self.formula(&format!("Vector3({left}, top, 0)"), &self.pane, plan, &tall)?)?;
         pane.StartAnimation(h!("Size"), &self.formula(&size, &self.pane, plan, &tall)?)?;
         self.glass.outline().StartAnimation(h!("Size"), &self.formula(&size, &self.pane, plan, &tall)?)?;
-        self.glass.rim().StartAnimation(h!("Size"), &self.formula(&inner, &self.pane, plan, &tall)?)?;
 
         self.dot = Some(self.painter.dot(plan.dot, self.look.dark)?);
         let _ = self.dock.StopAnimation(h!("Offset"));

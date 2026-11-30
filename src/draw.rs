@@ -44,13 +44,7 @@ use windows::Win32::System::WinRT::Composition::{
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows_numerics::{Matrix3x2, Vector2};
 
-/// A picture in memory: rows of blue, green, red, alpha bytes, with the
-/// colours already multiplied by alpha.
-pub struct Pixels {
-    pub width: u32,
-    pub height: u32,
-    pub data: Vec<u8>,
-}
+pub use crate::shade::Pixels;
 
 pub struct Painter {
     compositor: Compositor,

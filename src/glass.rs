@@ -10,7 +10,7 @@ use windows::Graphics::Effects::{
 use windows::UI::Color;
 use windows::UI::Composition::{
     CompositionBackdropBrush, CompositionBrush, CompositionEffectSourceParameter,
-    CompositionLinearGradientBrush, CompositionRoundedRectangleGeometry, CompositionSpriteShape,
+    CompositionLinearGradientBrush, CompositionRoundedRectangleGeometry, CompositionStretch,
     Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG};
@@ -20,10 +20,11 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::{
 };
 use windows_numerics::Vector2;
 
+use crate::draw::Painter;
+use crate::shade;
+
 /// How much stronger colours are behind the glass; 1 leaves them as they are.
 const VIVID: f32 = 1.7;
-/// Width of the bright rim at 100% display scale.
-const RIM: f32 = 1.5;
 
 /// `(position, opacity)` from the top of the glass to the bottom.
 type Fade = [(f32, f32); 3];
@@ -34,17 +35,14 @@ const LIGHT_WASH: [Fade; 2] =
     [[(0.0, 0.10), (0.45, 0.02), (1.0, 0.06)], [(0.0, 0.70), (0.45, 0.58), (1.0, 0.64)]];
 const DARK_WASH: [Fade; 2] =
     [[(0.0, 0.03), (0.45, 0.06), (1.0, 0.10)], [(0.0, 0.62), (0.45, 0.68), (1.0, 0.74)]];
-/// Light caught by the rim: brightest along the top edge.
-const LIGHT_RIM: Fade = [(0.0, 0.80), (0.5, 0.18), (1.0, 0.45)];
-const DARK_RIM: Fade = [(0.0, 0.50), (0.5, 0.10), (1.0, 0.28)];
 
 pub struct Glass {
     compositor: Compositor,
     root: ContainerVisual,
     outline: CompositionRoundedRectangleGeometry,
-    rim: CompositionRoundedRectangleGeometry,
-    stroke: CompositionSpriteShape,
     wash: SpriteVisual,
+    /// The light on the pane's edge.
+    sheen: SpriteVisual,
 }
 
 impl Glass {
@@ -61,21 +59,18 @@ impl Glass {
         let wash = compositor.CreateSpriteVisual()?;
         wash.SetRelativeSizeAdjustment(whole)?;
 
-        let rim = compositor.CreateRoundedRectangleGeometry()?;
-        let stroke = compositor.CreateSpriteShapeWithGeometry(&rim)?;
-        let edge = compositor.CreateShapeVisual()?;
-        edge.SetRelativeSizeAdjustment(whole)?;
-        edge.Shapes()?.Append(&stroke)?;
+        let sheen = compositor.CreateSpriteVisual()?;
+        sheen.SetRelativeSizeAdjustment(whole)?;
 
         let children = root.Children()?;
         children.InsertAtTop(&behind)?;
         children.InsertAtTop(&wash)?;
-        children.InsertAtTop(&edge)?;
-        Ok(Glass { compositor: compositor.clone(), root, outline, rim, stroke, wash })
+        children.InsertAtTop(&sheen)?;
+        Ok(Glass { compositor: compositor.clone(), root, outline, wash, sheen })
     }
 
-    /// The pane. Whoever places it sets its size, and the sizes of
-    /// `outline` and `rim`, which must follow it.
+    /// The pane. Whoever places it sets its size, and the size of
+    /// `outline`, which must follow it.
     pub fn visual(&self) -> &ContainerVisual {
         &self.root
     }
@@ -85,39 +80,34 @@ impl Glass {
         &self.outline
     }
 
-    /// The path of the bright rim; smaller than the pane by the returned
-    /// value of `shape` in each direction.
-    pub fn rim(&self) -> &CompositionRoundedRectangleGeometry {
-        &self.rim
-    }
-
-    /// Sets the corners and the rim's width, and returns that width.
-    pub fn shape(&self, radius: f32, scale: f32) -> Result<f32> {
+    /// Rounds the pane's corners and lights its edge like thick glass.
+    /// Without this the pane is a flat sheet with square corners.
+    pub unsafe fn shape(&self, painter: &Painter, radius: f32, scale: f32, dark: bool) -> Result<()> {
         self.outline.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
-        // The stroke is centred on its path, so the path sits half a stroke
-        // inside the glass.
-        let thickness = RIM * scale;
-        let inset = thickness / 2.0;
-        self.stroke.SetStrokeThickness(thickness)?;
-        self.rim.SetOffset(Vector2 { X: inset, Y: inset })?;
-        self.rim.SetCornerRadius(Vector2 { X: radius - inset, Y: radius - inset })?;
-        Ok(thickness)
+        let lit = shade::sheen(radius, scale, dark);
+        let picture = painter.icon(&lit, lit.width as f32)?;
+        picture.SetStretch(CompositionStretch::Fill)?;
+        // Stretched by its middle, so the corners keep their shape whatever
+        // the pane's size.
+        let stretched = self.compositor.CreateNineGridBrush()?;
+        stretched.SetSource(&picture)?;
+        stretched.SetInsets(radius.ceil())?;
+        self.sheen.SetBrush(&stretched)
     }
 
     /// Colours the glass for the light or dark look. `amount` runs from 0,
     /// clear, to 1, tinted so far that little of the screen behind shows.
     pub fn look(&self, dark: bool, amount: f32) -> Result<()> {
         let amount = amount.clamp(0.0, 1.0);
-        let (shade, [clear, tinted], rim) = match dark {
-            true => (0, &DARK_WASH, &DARK_RIM),
-            false => (255, &LIGHT_WASH, &LIGHT_RIM),
+        let (shade, [clear, tinted]) = match dark {
+            true => (0, &DARK_WASH),
+            false => (255, &LIGHT_WASH),
         };
         let mut wash = *clear;
         for (stop, end) in wash.iter_mut().zip(tinted) {
             stop.1 += (end.1 - stop.1) * amount;
         }
-        self.wash.SetBrush(&downward(&self.compositor, shade, &wash)?)?;
-        self.stroke.SetStrokeBrush(&downward(&self.compositor, 255, rim)?)
+        self.wash.SetBrush(&downward(&self.compositor, shade, &wash)?)
     }
 }
 

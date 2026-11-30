@@ -138,9 +138,8 @@ impl Bar {
         let target = compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)?;
         let root = compositor.CreateContainerVisual()?;
         root.SetRelativeSizeAdjustment(flat(1.0, 1.0))?;
-        // A flat pane: square corners and no rim.
+        // A flat pane: square corners and no light on its edge.
         let glass = Glass::new(compositor)?;
-        glass.shape(0.0, 0.0)?;
         glass.visual().SetRelativeSizeAdjustment(flat(1.0, 1.0))?;
         root.Children()?.InsertAtTop(glass.visual())?;
         let sprite = || -> Result<SpriteVisual> {

@@ -569,7 +569,12 @@ impl Dock {
         let in_front = self.items.iter().find(|item| item.windows.contains(&front));
         self.front = in_front.map(|item| item.key.clone());
         if let Some(bar) = &mut self.bar {
-            tried(bar.app(in_front.map_or("Desktop", |item| item.name.as_str())));
+            let name = match in_front {
+                Some(item) => item.name.as_str(),
+                None if apps::ours(front) => "Beautiful Taskbar",
+                None => "Desktop",
+            };
+            tried(bar.app(name));
             // Keep hearing about the notification area's icons, and drop
             // those of programs that have gone.
             tray::stay_first();

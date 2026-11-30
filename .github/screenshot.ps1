@@ -6,6 +6,8 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -Namespace Native -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string kind, string title);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string kind, string title);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
 [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int size);
@@ -52,12 +54,28 @@ function Front {
     [Native.Win]::GetWindowText([Native.Win]::GetForegroundWindow(), $title, 200) | Out-Null
     $title.ToString()
 }
-# What a person would notice about the desktop around the dock.
-function Desktop($when) {
-    $bar = [Native.Win]::FindWindow('Shell_TrayWnd', $null)
+# The Windows taskbar itself: the dock keeps a hidden window of the same kind
+# to hear about notification-area icons, and that one does not count.
+function Taskbar {
+    $bar = [IntPtr]::Zero
+    do {
+        $bar = [Native.Win]::FindWindowEx([IntPtr]::Zero, $bar, 'Shell_TrayWnd', $null)
+        $owner = 0
+        [Native.Win]::GetWindowThreadProcessId($bar, [ref]$owner) | Out-Null
+    } while ($bar -ne [IntPtr]::Zero -and $script:dock -and $owner -eq $script:dock.Id)
+    $bar
+}
+# What a person would notice about the desktop around the dock. Fails when
+# the Windows taskbar is not in the state it should be in by then.
+function Desktop($when, $expected) {
+    $bar = Taskbar
     $taskbar = if ($bar -eq [IntPtr]::Zero) { 'missing' } elseif ([Native.Win]::IsWindowVisible($bar)) { 'shown' } else { 'hidden' }
     $free = [System.Windows.Forms.SystemInformation]::WorkingArea
     Write-Output "${when}: Windows taskbar $taskbar, room for windows $($free.Width) x $($free.Height), in front: $(Front)"
+    if ($taskbar -ne $expected) {
+        Write-Output "${when}: the Windows taskbar should be $expected"
+        $script:failed = $true
+    }
 }
 function Start-Dock {
     $script:dock = Start-Process -FilePath $program -PassThru
@@ -112,9 +130,9 @@ Point 5 60
 
 # 1. As it comes: the dock in place of the Windows taskbar.
 Remove-Item $choices -Recurse -ErrorAction SilentlyContinue
-Desktop 'before the dock'
+Desktop 'before the dock' 'shown'
 Start-Dock
-Desktop 'with the dock'
+Desktop 'with the dock' 'hidden'
 Shot '01-rest'
 
 # A program's icon in the notification area must turn up in the menu bar,
@@ -143,6 +161,13 @@ if ($script:clicks -eq 0) {
 } else {
     Write-Output "the icon in the menu bar passed a click on to its program (pointer at $x)"
 }
+# The mark at the left end opens the system menu.
+Point 22 14
+Click 2 4
+Wait 1
+Shot '01c-system-menu'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Wait 0.5
 $icon.Visible = $false
 $icon.Dispose()
 Point 5 60
@@ -159,11 +184,11 @@ Shot '04-pointer-away'
 Point $middle $row
 Click 2 4
 Wait 1
-Desktop 'after a click on Notepad'
+Desktop 'after a click on Notepad' 'hidden'
 Shot '05-notepad-put-away'
 Click 2 4
 Wait 1
-Desktop 'after a second click'
+Desktop 'after a second click' 'hidden'
 
 # Right button: the menu, which lists both Notepad windows. The second one
 # is picked with the keyboard.
@@ -172,7 +197,7 @@ Wait 1
 Shot '06-menu-with-two-windows'
 [System.Windows.Forms.SendKeys]::SendWait('{DOWN}{DOWN}{ENTER}')
 Wait 1
-Desktop 'after picking the second window from the menu'
+Desktop 'after picking the second window from the menu' 'hidden'
 Point ($middle - 64) $row
 
 # A click on an app that is not open starts it; its icon jumps meanwhile.
@@ -206,7 +231,7 @@ Wait 1
 [System.Windows.Forms.SendKeys]::SendWait('{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}')
 Wait 2
 $settings = [Native.Win]::FindWindow('BeautifulTaskbarSettings', 'Dock Settings')
-Desktop 'with the settings open'
+Desktop 'with the settings open' 'hidden'
 Shot '09c-settings'
 if ($settings -eq [IntPtr]::Zero) {
     Write-Output 'the settings window did not open'
@@ -222,6 +247,10 @@ if ($settings -eq [IntPtr]::Zero) {
     Shot '09d-largest-and-no-dots'
     $now = Get-ItemProperty $choices
     Write-Output "settings saved: size $($now.DockSize), dots $($now.Dots)"
+    if ($now.DockSize -lt 900 -or $now.Dots -ne 0) {
+        Write-Output 'the slider and the switch in the settings did not take the clicks'
+        $script:failed = $true
+    }
     [System.Windows.Forms.SendKeys]::SendWait('%{F4}')
     Wait 1
 }
@@ -235,7 +264,7 @@ $script:dock.Refresh()
 Write-Output ('8 idle seconds: {0:N0} ms of processor time, {1:N1} MB of memory afterwards' -f ($script:dock.TotalProcessorTime.TotalMilliseconds - $before), ($script:dock.WorkingSet64 / 1MB))
 Write-Output "kept in the dock: $((Get-ItemProperty $choices -ErrorAction SilentlyContinue).Pins -join ' | ')"
 Stop-Dock 'first run'
-Desktop 'after quitting'
+Desktop 'after quitting' 'shown'
 
 # 2. Large icons, most magnification, tinted glass, the other Windows look,
 # and the Windows taskbar left alone.
@@ -247,7 +276,7 @@ Set-ItemProperty $choices DockGlass 1000 -Type DWord
 Set-ItemProperty $choices Dots 1 -Type DWord
 Set-ItemProperty $choices Replace 0 -Type DWord
 Start-Dock
-Desktop 'beside the Windows taskbar'
+Desktop 'beside the Windows taskbar' 'shown'
 Shot '10-large-other-look'
 Point $middle ($screen.Height - 100)
 Shot '11-large-pointer'
@@ -263,7 +292,7 @@ Set-ItemProperty $choices DockGlass 0 -Type DWord
 Set-ItemProperty $choices Replace 1 -Type DWord
 Set-ItemProperty $choices Hiding 1 -Type DWord
 Start-Dock
-Desktop 'with a hiding dock'
+Desktop 'with a hiding dock' 'hidden'
 Shot '12-hidden'
 Point $middle ($screen.Height - 1)
 Shot '13-back'
@@ -273,7 +302,7 @@ Point 5 60
 Wait 2
 Shot '15-hidden-again'
 Stop-Dock 'third run'
-Desktop 'at the end'
+Desktop 'at the end' 'shown'
 
 foreach ($pad in $notepad, $second) { if (-not $pad.HasExited) { $pad.Kill() } }
 if ($script:failed) { exit 1 }

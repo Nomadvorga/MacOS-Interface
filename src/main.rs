@@ -18,6 +18,7 @@ mod prefs;
 mod scene;
 #[cfg(windows)]
 mod settings;
+mod shade;
 #[cfg(windows)]
 mod taskbar;
 #[cfg(windows)]

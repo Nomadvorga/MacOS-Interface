@@ -263,6 +263,11 @@ unsafe fn process_of(hwnd: HWND) -> u32 {
     process
 }
 
+/// Whether a window is one of this program's own, such as its settings.
+pub unsafe fn ours(hwnd: HWND) -> bool {
+    process_of(hwnd) == GetCurrentProcessId()
+}
+
 /// The key of a process and what starts another copy of it.
 unsafe fn identify(process: u32) -> Option<(String, String)> {
     let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
