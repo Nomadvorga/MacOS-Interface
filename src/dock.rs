@@ -46,7 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_TOPALIGN, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MA_NOACTIVATE,
     MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SW_HIDE,
     SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN,
+    WM_CLOSE, WM_DESTROY, WM_INPUT, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -57,6 +57,7 @@ use crate::apps::{self, Known};
 use crate::bar::{self, Bar, Spot};
 use crate::draw::Painter;
 use crate::language;
+use crate::peek::{self, Hit, Peek};
 use crate::layout::{self, Kind, Plan, Style};
 use crate::scene::{Art, Look, Piece, Scene};
 use crate::prefs::{self, Change, Values};
@@ -87,9 +88,23 @@ const TIMER_TUCK: usize = 3;
 const TIMER_CLEAR: usize = 4;
 /// Hands idle memory back to Windows once the dock has been left alone.
 const TIMER_REST: usize = 5;
+/// Shows the previews of an app's windows once the pointer has stayed on
+/// its icon, and puts them away once it has left both.
+const TIMER_PEEK: usize = 6;
+const TIMER_UNPEEK: usize = 7;
+/// Looks at the keyboard's language shortly after a key that may have
+/// switched it, and once more for apps that take their time.
+const TIMER_LANGUAGE: usize = 8;
+const TIMER_LANGUAGE_AGAIN: usize = 9;
 
 const LOOK_AFTER: u32 = 150;
 const LANGUAGE_AFTER: u32 = 250;
+const LANGUAGE_SOON: u32 = 100;
+const LANGUAGE_AGAIN: u32 = 500;
+const PEEK_AFTER: u32 = 350;
+const UNPEEK_AFTER: u32 = 450;
+/// An app has previews when it has at least this many windows.
+const PEEK_FROM: usize = 2;
 const SETTLE_AFTER: u32 = 320;
 const TUCK_AFTER: u32 = 700;
 const CLEAR_AFTER: u32 = 400;
@@ -199,6 +214,15 @@ struct Dock {
     bar: Option<Bar>,
     /// The app in front, by its key.
     front: Option<String>,
+    /// The row of window previews, once it has been needed.
+    peek: Option<Peek>,
+    /// The app whose windows it shows now, by its key.
+    peeking: Option<String>,
+    /// Every open window in the order the dock first saw it, which is the
+    /// order the previews keep however the windows are stacked.
+    seen: Vec<HWND>,
+    /// Where the top of the dock's window is on the screen.
+    top: i32,
     /// Until then, a call for notification-area icons is the dock's own.
     own_call: Instant,
     plan: Plan,
@@ -334,6 +358,10 @@ pub fn run() -> Result<()> {
             scene,
             bar: None,
             front: None,
+            peek: None,
+            peeking: None,
+            seen: Vec::new(),
+            top: 0,
             own_call: Instant::now(),
             plan: layout::plan(0.0, Style { icon: 52.0, magnify: 1.0, scale: 1.0 }, &[]),
             items: Vec::new(),
@@ -569,12 +597,33 @@ impl Dock {
         let same = items.len() == self.items.len()
             && items.iter().zip(&self.items).all(|(new, old)| new.key == old.key);
         self.items = items;
+        let open: Vec<HWND> = self.items.iter().flat_map(|item| item.windows.iter().copied()).collect();
+        self.seen.retain(|window| open.contains(window));
+        // Front-most first, so that windows found together count as opened
+        // in the order they were last used.
+        for window in open {
+            if !self.seen.contains(&window) {
+                self.seen.push(window);
+            }
+        }
         if same {
             for (index, item) in self.items.iter().enumerate() {
                 tried(self.scene.running(index, !item.windows.is_empty()));
             }
         } else {
             self.arrange(animate);
+        }
+
+        // The previews follow their app's windows as they open and close.
+        if let Some(index) = self.peeking.as_ref().and_then(|key| self.items.iter().position(|item| &item.key == key)) {
+            let windows = self.in_order(index);
+            if windows.is_empty() {
+                self.unpeek();
+            } else if self.peek.as_ref().is_some_and(|peek| peek.windows() != windows) {
+                self.peek(index);
+            }
+        } else if self.peeking.is_some() {
+            self.unpeek();
         }
 
         // The menu bar names the app in front.
@@ -680,6 +729,7 @@ impl Dock {
             }
             strip.bottom
         };
+        self.top = bottom - tall;
         let _ = SetWindowPos(
             self.hwnd,
             Some(HWND_TOPMOST),
@@ -689,6 +739,9 @@ impl Dock {
             tall,
             SWP_NOACTIVATE,
         );
+        if let (Some(_), Some(peek)) = (&self.peeking, &self.peek) {
+            peek.raise();
+        }
         self.shape();
     }
 
@@ -742,6 +795,7 @@ impl Dock {
         if hovered != self.hovered {
             self.hovered = hovered;
             tried(self.scene.name(hovered));
+            self.aim();
         }
 
         if !held {
@@ -758,6 +812,7 @@ impl Dock {
         // the others make room.
         let key = drag.key.clone();
         tried(self.scene.name(None));
+        self.unpeek();
         let over = hovered.and_then(|index| self.items.get(index).map(|item| (index, item)));
         if let Some((index, item)) = over {
             if item.what == What::App && item.key != key {
@@ -787,9 +842,115 @@ impl Dock {
         self.look(true);
     }
 
+    /// Whether the item at `index` is an app with windows to choose from.
+    fn has_previews(&self, index: usize) -> bool {
+        self.settings.previews
+            && self.items.get(index).is_some_and(|item| item.what == What::App && item.windows.len() >= PEEK_FROM)
+    }
+
+    /// The windows of the item at `index` in the order they were opened.
+    fn in_order(&self, index: usize) -> Vec<HWND> {
+        let mut windows = self.items.get(index).map(|item| item.windows.clone()).unwrap_or_default();
+        windows.sort_by_key(|window| self.seen.iter().position(|seen| seen == window));
+        windows
+    }
+
+    /// Takes up what the pointer is on now, as far as the previews go: they
+    /// come up a moment after it stops on an app with several windows,
+    /// follow it at once to the next such app, and go when it moves on to
+    /// anything else.
+    unsafe fn aim(&mut self) {
+        let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
+        let hovered = self.hovered.filter(|&index| self.has_previews(index));
+        let shown = self.peeking.is_some();
+        match hovered {
+            Some(index) if self.peeking.as_ref() == Some(&self.items[index].key) => {
+                let _ = KillTimer(Some(self.hwnd), TIMER_UNPEEK);
+                tried(self.scene.name(None));
+            }
+            Some(index) if shown => self.peek(index),
+            Some(_) => {
+                SetTimer(Some(self.hwnd), TIMER_PEEK, PEEK_AFTER, None);
+            }
+            None if shown && self.hovered.is_some() => self.unpeek(),
+            // Off the dock: the pointer may be on its way to the previews.
+            None if shown => {
+                SetTimer(Some(self.hwnd), TIMER_UNPEEK, UNPEEK_AFTER, None);
+            }
+            None => {}
+        }
+    }
+
+    /// Shows the previews of the windows of the item at `index`, above it
+    /// where its name would be.
+    unsafe fn peek(&mut self, index: usize) {
+        let _ = KillTimer(Some(self.hwnd), TIMER_UNPEEK);
+        let (Some(slot), Some(item)) = (self.plan.slots.get(index), self.items.get(index)) else { return };
+        let middle = self.screen.left + (slot.left + slot.width / 2.0) as i32;
+        let bottom = self.top + self.plan.label_bottom as i32;
+        let key = item.key.clone();
+        let windows = self.in_order(index);
+        if self.peek.is_none() {
+            match Peek::new(&self.compositor, self.painter.clone(), peek_event) {
+                Ok(peek) => self.peek = Some(peek),
+                Err(error) => return note(&format!("{error:?}")),
+            }
+        }
+        let Some(peek) = &mut self.peek else { return };
+        match peek.show(&windows, middle, bottom, self.screen, self.scale, self.dark, self.settings.glass) {
+            Ok(()) => {
+                self.peeking = Some(key);
+                tried(self.scene.name(None));
+            }
+            Err(error) => {
+                note(&format!("{error:?}"));
+                self.unpeek();
+            }
+        }
+    }
+
+    /// Puts the previews away.
+    unsafe fn unpeek(&mut self) {
+        let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
+        let _ = KillTimer(Some(self.hwnd), TIMER_UNPEEK);
+        if self.peeking.take().is_some() {
+            if let Some(peek) = &mut self.peek {
+                peek.hide();
+            }
+            if self.settings.hiding && !self.inside {
+                SetTimer(Some(self.hwnd), TIMER_TUCK, TUCK_AFTER, None);
+            }
+        }
+    }
+
+    /// Something happened on the row of previews.
+    unsafe fn peek_event(&mut self, event: peek::Event) -> Option<Then> {
+        let peek = self.peek.as_mut()?;
+        match event {
+            peek::Event::Pointer(x, y) => {
+                let _ = KillTimer(Some(self.hwnd), TIMER_UNPEEK);
+                tried(peek.pointer(Some((x, y))));
+            }
+            peek::Event::Left => {
+                tried(peek.pointer(None));
+                SetTimer(Some(self.hwnd), TIMER_UNPEEK, UNPEEK_AFTER, None);
+            }
+            peek::Event::Click(x, y) => match peek.hit(x, y)? {
+                Hit::Show(window) => {
+                    self.unpeek();
+                    return Some(Then::Forward(window));
+                }
+                // The row stays, and closes up once the window has gone.
+                Hit::Close(window) => return Some(Then::Close(vec![window])),
+            },
+        }
+        None
+    }
+
     unsafe fn leave(&mut self) {
         self.inside = false;
         self.hovered = None;
+        self.aim();
         if let Some(pressed) = self.pressed.take() {
             tried(self.scene.press(pressed, false));
         }
@@ -845,6 +1006,7 @@ impl Dock {
         };
         let tick = |on: bool| if on { MF_CHECKED } else { MF_STRING };
 
+        self.unpeek();
         let menu = CreatePopupMenu().unwrap_or_default();
         let item = index.and_then(|index| self.items.get(index));
         self.menu_for = item.map(|item| item.key.clone());
@@ -966,6 +1128,7 @@ impl Dock {
             }
         }
         self.fit_bar();
+        language::watch_keys(self.hwnd, true);
         if self.settings.tray {
             self.own_call = Instant::now() + OWN_CALL;
             tried(tray::start(self.hwnd, WM_ICONS));
@@ -976,6 +1139,7 @@ impl Dock {
     }
 
     unsafe fn drop_bar(&mut self) {
+        language::watch_keys(self.hwnd, false);
         tray::stop();
         if let Some(bar) = self.bar.take() {
             bar.close();
@@ -1090,7 +1254,8 @@ impl Dock {
 
     /// The settings as the settings window shows them.
     fn values(&self) -> Values {
-        let mut switches = [false; 7];
+        let mut switches = [false; 8];
+        switches[prefs::PREVIEWS] = self.settings.previews;
         switches[prefs::HIDING] = self.settings.hiding;
         switches[prefs::BOUNCE] = self.settings.bounce;
         switches[prefs::DOTS] = self.settings.dots;
@@ -1146,6 +1311,10 @@ impl Dock {
                         self.stand();
                     }
                     prefs::BOUNCE => self.settings.bounce = on,
+                    prefs::PREVIEWS => {
+                        self.settings.previews = on;
+                        self.unpeek();
+                    }
                     prefs::DOTS => {
                         self.settings.dots = on;
                         self.restyle();
@@ -1184,6 +1353,7 @@ impl Dock {
 
     /// Builds the scene anew after a change to how it looks.
     unsafe fn restyle(&mut self) {
+        self.unpeek();
         tried(self.scene.restyle(self.style()));
         self.arrange(false);
     }
@@ -1197,6 +1367,10 @@ impl Dock {
         };
         tried(painter.tell_when_lost(self.hwnd, WM_REPAINT));
         self.painter = painter.clone();
+        self.unpeek();
+        if let Some(peek) = &mut self.peek {
+            peek.repaint(painter.clone());
+        }
         self.scene.repaint(painter.clone());
         self.arrange(false);
         if let Some(bar) = &mut self.bar {
@@ -1256,7 +1430,10 @@ impl Dock {
             }
             WM_BAR => match wparam.0 as u32 {
                 // A game or film has taken the whole screen: step aside.
-                ABN_FULLSCREENAPP => return Some(Then::Visible(lparam.0 == 0)),
+                ABN_FULLSCREENAPP => {
+                    self.unpeek();
+                    return Some(Then::Visible(lparam.0 == 0));
+                }
                 ABN_POSCHANGED => self.stand(),
                 _ => {}
             },
@@ -1273,8 +1450,21 @@ impl Dock {
                         }
                     }
                     TIMER_SETTLE => self.shape(),
+                    TIMER_PEEK => {
+                        let ready = self.inside && !self.menu_open && !self.drag.as_ref().is_some_and(|drag| drag.moved);
+                        if let Some(index) = self.hovered.filter(|&index| ready && self.has_previews(index)) {
+                            self.peek(index);
+                        }
+                    }
+                    TIMER_UNPEEK => self.unpeek(),
+                    TIMER_LANGUAGE => {
+                        self.language();
+                        SetTimer(Some(self.hwnd), TIMER_LANGUAGE_AGAIN, LANGUAGE_AGAIN, None);
+                    }
+                    TIMER_LANGUAGE_AGAIN => self.language(),
                     TIMER_TUCK => {
-                        if self.settings.hiding && !self.inside && !self.menu_open && !self.tucked {
+                        let busy = self.inside || self.menu_open || self.peeking.is_some();
+                        if self.settings.hiding && !busy && !self.tucked {
                             self.tucked = true;
                             tried(self.scene.tuck(true));
                             SetTimer(Some(self.hwnd), TIMER_SETTLE, SETTLE_AFTER, None);
@@ -1344,6 +1534,10 @@ impl Dock {
 
     unsafe fn shut_down(&mut self) {
         prefs::close();
+        self.unpeek();
+        if let Some(peek) = self.peek.take() {
+            peek.close();
+        }
         self.drop_bar();
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray_icon(self.hwnd));
         taskbar::leave(self.hwnd);
@@ -1378,6 +1572,16 @@ unsafe fn add_tray_icon(hwnd: HWND) {
 /// the dock made.
 fn with_dock<T>(work: impl FnOnce(&mut Dock) -> T) -> Option<T> {
     DOCK.with(|dock| dock.try_borrow_mut().ok().and_then(|mut dock| dock.as_mut().map(work)))
+}
+
+/// The previews' way of telling the dock what happened on them.
+fn peek_event(event: peek::Event) {
+    let Some((hwnd, mut then)) = with_dock(|dock| (dock.hwnd, unsafe { dock.peek_event(event) })) else {
+        return;
+    };
+    while let Some(step) = then {
+        then = unsafe { carry_out(hwnd, step) };
+    }
 }
 
 /// The menu bar's way of telling the dock what happened on it.
@@ -1488,6 +1692,12 @@ unsafe extern "system" fn window_proc(
     match message {
         // A click on the dock must not take the keyboard from the app in use.
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_INPUT => {
+            if language::may_have_switched(lparam) {
+                SetTimer(Some(hwnd), TIMER_LANGUAGE, LANGUAGE_SOON, None);
+            }
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
         WM_DESTROY => {
             with_dock(|dock| dock.shut_down());
             PostQuitMessage(0);

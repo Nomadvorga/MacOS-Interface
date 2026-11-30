@@ -210,9 +210,192 @@ impl Plan {
     }
 }
 
+/// One window in the row of previews: a title over a small picture of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub left: f32,
+    pub width: f32,
+    /// The picture, as large as fits its frame without changing its
+    /// proportions: left, top, width, height.
+    pub picture: (f32, f32, f32, f32),
+}
+
+/// The row of an app's windows shown above its icon. Everything is in
+/// pixels from the top left of the row's own window, which is larger than
+/// the glass by `margin` on each side, for the shadow.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Previews {
+    pub width: f32,
+    pub height: f32,
+    pub margin: f32,
+    pub radius: f32,
+    /// The cards' top and height; the pointer lights the whole card.
+    pub top: f32,
+    pub tall: f32,
+    /// Space between a card's edge and what is in it.
+    pub inset: f32,
+    pub title_top: f32,
+    pub title_height: f32,
+    /// The button that closes the window, at the end of its title.
+    pub button: f32,
+    pub cards: Vec<Card>,
+}
+
+// Sizes of the previews at 100% display scale.
+const PREVIEW_EDGE: f32 = 8.0;
+const CARD_INSET: f32 = 8.0;
+const CARD_GAP: f32 = 2.0;
+const TITLE: f32 = 20.0;
+const TITLE_GAP: f32 = 6.0;
+const PICTURE: f32 = 116.0;
+/// A picture's frame is at most this many times as wide as it is tall, and
+/// at least this many.
+const WIDEST: f32 = 1.7;
+const NARROWEST: f32 = 0.9;
+/// Pictures get this much smaller, at most, to fit many windows in.
+const SMALLEST_PICTURE: f32 = 0.5;
+const PREVIEW_ROUNDING: f32 = 16.0;
+
+/// Lays out previews of windows with these sizes, in a row at most `room`
+/// wide. Windows that do not fit even with small pictures are left out.
+pub fn previews(windows: &[(f32, f32)], scale: f32, room: f32) -> Previews {
+    let px = |length: f32| (length * scale).round();
+    let (margin, edge, inset, gap) = (px(SHADOW), px(PREVIEW_EDGE), px(CARD_INSET), px(CARD_GAP));
+    let frames = |tall: f32, count: usize| -> Vec<f32> {
+        windows[..count]
+            .iter()
+            .map(|&(wide, high)| (tall * wide / high.max(1.0)).clamp(tall * NARROWEST, tall * WIDEST).round())
+            .collect()
+    };
+    let across = |frames: &[f32]| {
+        2.0 * (margin + edge)
+            + frames.iter().map(|frame| frame + 2.0 * inset).sum::<f32>()
+            + gap * frames.len().saturating_sub(1) as f32
+    };
+
+    let mut count = windows.len();
+    let mut tall = px(PICTURE);
+    let wanted = across(&frames(tall, count));
+    if wanted > room {
+        // The cards' own edges do not shrink, the pictures do.
+        let fixed = wanted - frames(tall, count).iter().sum::<f32>();
+        let share = ((room - fixed) / (wanted - fixed)).clamp(SMALLEST_PICTURE, 1.0);
+        tall = (tall * share).floor();
+        while count > 1 && across(&frames(tall, count)) > room {
+            count -= 1;
+        }
+    }
+
+    let top = margin + edge;
+    let title_height = px(TITLE);
+    let picture_top = top + inset + title_height + px(TITLE_GAP);
+    let mut left = margin + edge;
+    let mut cards = Vec::with_capacity(count);
+    for (frame, &(wide, high)) in frames(tall, count).into_iter().zip(windows) {
+        let fit = (frame / wide.max(1.0)).min(tall / high.max(1.0));
+        let (wide, high) = ((wide * fit).round(), (high * fit).round());
+        cards.push(Card {
+            left,
+            width: frame + 2.0 * inset,
+            picture: (
+                left + inset + ((frame - wide) / 2.0).round(),
+                picture_top + ((tall - high) / 2.0).round(),
+                wide,
+                high,
+            ),
+        });
+        left += frame + 2.0 * inset + gap;
+    }
+    Previews {
+        width: left - gap + edge + margin,
+        height: picture_top + tall + inset + edge + margin,
+        margin,
+        radius: px(PREVIEW_ROUNDING),
+        top,
+        tall: picture_top + tall + inset - top,
+        inset,
+        title_top: top + inset,
+        title_height,
+        button: px(14.0),
+        cards,
+    }
+}
+
+impl Previews {
+    /// The card under a pointer at `x`, `y`.
+    pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        if y < self.top || y >= self.top + self.tall {
+            return None;
+        }
+        self.cards.iter().position(|card| x >= card.left && x < card.left + card.width)
+    }
+
+    /// Where a card's close button is: left, top.
+    pub fn button_at(&self, card: &Card) -> (f32, f32) {
+        (
+            card.left + card.width - self.inset - self.button,
+            self.title_top + ((self.title_height - self.button) / 2.0).round(),
+        )
+    }
+
+    /// Whether a pointer at `x`, `y` is on a card's close button, with a
+    /// little to spare around it.
+    pub fn on_button(&self, card: &Card, x: f32, y: f32) -> bool {
+        let (left, top) = self.button_at(card);
+        let spare = self.inset / 2.0;
+        x >= left - spare && x < left + self.button + spare && y >= top - spare && y < top + self.button + spare
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_stand_side_by_side_inside_their_window() {
+        let row = previews(&[(1200.0, 800.0), (600.0, 900.0)], 1.0, 1900.0);
+        assert_eq!(row.cards.len(), 2);
+        // Three to two keeps its shape; a tall window gets the narrowest frame.
+        assert_eq!(row.cards[0].picture, (30.0, 56.0, 174.0, 116.0));
+        assert_eq!(row.cards[0].width, 174.0 + 16.0);
+        assert_eq!(row.cards[1].left, row.cards[0].left + row.cards[0].width + 2.0);
+        assert_eq!(row.cards[1].picture.2, 77.0);
+        assert_eq!(row.cards[1].width, 104.0 + 16.0);
+        let last = &row.cards[1];
+        assert_eq!(row.width, last.left + last.width + 8.0 + 14.0);
+        assert_eq!(row.height, 56.0 + 116.0 + 8.0 + 8.0 + 14.0);
+        for card in &row.cards {
+            let (left, top, wide, high) = card.picture;
+            assert!(left >= card.left + row.inset && left + wide <= card.left + card.width - row.inset);
+            assert!(top >= row.title_top + row.title_height && top + high <= row.top + row.tall - row.inset);
+        }
+    }
+
+    #[test]
+    fn the_pointer_finds_cards_and_their_close_buttons() {
+        let row = previews(&[(1200.0, 800.0), (1200.0, 800.0)], 1.0, 1900.0);
+        let second = &row.cards[1];
+        assert_eq!(row.hit(second.left + 5.0, row.top + 5.0), Some(1));
+        assert_eq!(row.hit(second.left + 5.0, row.top - 1.0), None);
+        assert_eq!(row.hit(5.0, row.top + 5.0), None);
+        let (left, top) = row.button_at(second);
+        assert!(row.on_button(second, left + 7.0, top + 7.0));
+        assert!(!row.on_button(second, second.left + 20.0, top + 7.0));
+        assert!(left + row.button <= second.left + second.width - row.inset);
+    }
+
+    #[test]
+    fn many_windows_get_smaller_pictures_and_then_fewer() {
+        let windows = vec![(1600.0, 900.0); 6];
+        let roomy = previews(&windows, 1.0, 1900.0);
+        let tight = previews(&windows, 1.0, 1000.0);
+        assert_eq!(tight.cards.len(), 6);
+        assert!(tight.cards[0].picture.3 < roomy.cards[0].picture.3);
+        assert!(tight.width <= 1000.0);
+        let crowded = previews(&vec![(1600.0, 900.0); 30], 1.0, 1000.0);
+        assert!(crowded.cards.len() < 30 && !crowded.cards.is_empty());
+        assert!(crowded.width <= 1000.0);
+    }
 
     const PLAIN: Style = Style { icon: 52.0, magnify: 1.0, scale: 1.0 };
     const SWELLING: Style = Style { icon: 52.0, magnify: 2.0, scale: 1.0 };

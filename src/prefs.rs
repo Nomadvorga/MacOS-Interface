@@ -46,6 +46,7 @@ pub const BAR: usize = 3;
 pub const TRAY: usize = 4;
 pub const REPLACE: usize = 5;
 pub const AUTOSTART: usize = 6;
+pub const PREVIEWS: usize = 7;
 
 /// The sliders, by their place in `Values::sliders`.
 pub const SIZE: usize = 0;
@@ -56,7 +57,7 @@ pub const GLASS: usize = 2;
 pub struct Values {
     /// Each from 0 to 1.
     pub sliders: [f32; 3],
-    pub switches: [bool; 7],
+    pub switches: [bool; 8],
 }
 
 pub enum Change {
@@ -82,6 +83,7 @@ const GROUPS: [&[Row]; 4] = [
         Row::Switch("Automatically hide and show the Dock", HIDING),
         Row::Switch("Animate opening applications", BOUNCE),
         Row::Switch("Show indicators for open applications", DOTS),
+        Row::Switch("Show window previews when pointing at an application", PREVIEWS),
     ],
     &[
         Row::Switch("Show the menu bar", BAR),

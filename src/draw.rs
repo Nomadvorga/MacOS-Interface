@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
 };
@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -297,6 +297,66 @@ impl Painter {
             Ok(())
         })?;
         Ok((brush, width, height))
+    }
+
+    /// A line of text at most `wide` pixels long, cut short with an
+    /// ellipsis if it is longer, and its size.
+    pub unsafe fn fitted(
+        &self,
+        text: &str,
+        size: f32,
+        wide: f32,
+        shade: f32,
+    ) -> Result<(CompositionSurfaceBrush, f32, f32)> {
+        let format = self.write.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_MEDIUM,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!(""),
+        )?;
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let layout = self.write.CreateTextLayout(&text, &format, wide.max(1.0), size * 3.0)?;
+        let cut = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+        layout.SetTrimming(&cut, &self.write.CreateEllipsisTrimmingSign(&format)?)?;
+        let mut written = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut written)?;
+        let (width, height) = (written.width.ceil().clamp(1.0, wide.max(1.0)), written.height.ceil().max(1.0));
+        let brush = self.picture(width, height, |context| {
+            context.DrawTextLayout(
+                Vector2 { X: 0.0, Y: 0.0 },
+                &layout,
+                &context.CreateSolidColorBrush(&colour(shade, shade, shade, 0.92), None)?,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+            Ok(())
+        })?;
+        Ok((brush, width, height))
+    }
+
+    /// A cross on a disc: the button that closes a window.
+    pub unsafe fn cross(&self, side: f32, shade: f32) -> Result<CompositionSurfaceBrush> {
+        self.picture(side, side, |context| {
+            let half = side / 2.0;
+            let disc = context.CreateSolidColorBrush(&colour(shade, shade, shade, 0.22), None)?;
+            context.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: half, Y: half }, radiusX: half, radiusY: half }, &disc);
+            let ink = context.CreateSolidColorBrush(&colour(shade, shade, shade, 0.92), None)?;
+            let arm = side * 0.2;
+            let stroke = (side * 0.1).max(1.0);
+            for turn in [-1.0, 1.0] {
+                context.DrawLine(
+                    Vector2 { X: half - arm, Y: half - arm * turn },
+                    Vector2 { X: half + arm, Y: half + arm * turn },
+                    &ink,
+                    stroke,
+                    None,
+                );
+            }
+            Ok(())
+        })
     }
 
     /// A few letters in a rounded frame, as the Mac shows the keyboard's

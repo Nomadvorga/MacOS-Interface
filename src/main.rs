@@ -15,6 +15,8 @@ mod glass;
 mod language;
 mod layout;
 #[cfg(windows)]
+mod peek;
+#[cfg(windows)]
 mod prefs;
 #[cfg(windows)]
 mod scene;

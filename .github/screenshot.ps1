@@ -13,9 +13,10 @@ Add-Type -Namespace Native -Name Win -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int size);
 [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr window, ref System.Drawing.Point point);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr window, string name);
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out System.Drawing.Rectangle box);
 [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint thread);
 [DllImport("user32.dll")] public static extern int GetKeyboardLayoutList(int count, IntPtr list);
-[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr first, IntPtr second);
+[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
 '@
 $program = 'target\release\beautiful-taskbar.exe'
 $notes = 'target\release\beautiful-taskbar-error.txt'
@@ -195,9 +196,18 @@ if ([Native.Win]::GetKeyboardLayoutList(0, [IntPtr]::Zero) -lt 2) {
     Wait 1.5
     Language-Check 'after picking the second language from the menu' 'RU' '0419'
     Shot '01e-russian'
-    [Native.Win]::PostMessage($typing, 0x50, [IntPtr]::Zero, [IntPtr]0x04090409) | Out-Null
-    Wait 1.5
-    Language-Check 'after switching back from elsewhere' 'EN' '0409'
+    # With the keyboard, as people do: the Windows key and Space, or failing
+    # that Alt and Shift.
+    foreach ($keys in @(0x5B, 0x20), @(0x12, 0x10)) {
+        if ((Language-Of $typing) -eq '0419') {
+            [Native.Win]::keybd_event($keys[0], 0, 0, [UIntPtr]::Zero)
+            [Native.Win]::keybd_event($keys[1], 0, 0, [UIntPtr]::Zero)
+            [Native.Win]::keybd_event($keys[1], 0, 2, [UIntPtr]::Zero)
+            [Native.Win]::keybd_event($keys[0], 0, 2, [UIntPtr]::Zero)
+            Wait 1.5
+        }
+    }
+    Language-Check 'after switching back with the keyboard' 'EN' '0409'
 }
 Point 5 60
 
@@ -239,6 +249,49 @@ Point ($middle - 64) $row
 Shot '03-pointer-on-edge'
 Point 5 60
 Shot '04-pointer-away'
+
+# Pointing at an app with two windows shows a preview of each above its
+# icon, and a click on a preview brings that window to the front.
+function Previews {
+    $found = [Native.Win]::FindWindow('BeautifulTaskbarPreviews', 'Window Previews')
+    if ($found -ne [IntPtr]::Zero -and [Native.Win]::IsWindowVisible($found)) {
+        # Left, top, right, bottom: a rectangle read as x, y, width, height.
+        $place = New-Object System.Drawing.Rectangle
+        [Native.Win]::GetWindowRect($found, [ref]$place) | Out-Null
+        $place
+    }
+}
+Point $middle $row
+Wait 1
+Shot '04b-previews'
+$box = Previews
+if (-not $box) {
+    Write-Output 'pointing at Notepad with two windows open did not show their previews'
+    $script:failed = $true
+} else {
+    $was = [Native.Win]::GetForegroundWindow()
+    # The second of the two cards.
+    Point ([int]($box.X + ($box.Width - $box.X) * 0.75)) ([int](($box.Y + $box.Height) / 2))
+    Shot '04c-pointer-on-a-preview'
+    Click 2 4
+    Wait 1
+    $now = [Native.Win]::GetForegroundWindow()
+    Write-Output "previews: $($box.Width - $box.X) x $($box.Height - $box.Y), a click on the second moved the front from window $was to window $now ($(Front))"
+    if ($now -eq $was -or (Front) -ne 'Untitled - Notepad') {
+        Write-Output 'a click on a preview should bring that window to the front'
+        $script:failed = $true
+    }
+    if (Previews) {
+        Write-Output 'the previews should go once a window is picked'
+        $script:failed = $true
+    }
+}
+Point 5 60
+Wait 1
+if (Previews) {
+    Write-Output 'the previews should go once the pointer has left'
+    $script:failed = $true
+}
 
 # Notepad is in front, so a click on its icon puts it away and the next
 # click brings it back.
@@ -283,6 +336,31 @@ Point ($middle - 122) $row
 Wait 1
 Point 5 60
 Shot '09b-notepad-moved-to-the-front'
+
+# The button at the end of a preview's title closes that window, and the
+# previews go with the last but one.
+Point ($middle - 122) $row
+Wait 1
+$box = Previews
+if (-not $box) {
+    Write-Output 'no previews to close a window from'
+    $script:failed = $true
+} else {
+    # Inside the shadow, the row's edge and the card's: the second card's button.
+    Point ($box.Width - 37) ($box.Y + 40)
+    Shot '09e-pointer-on-a-close-button'
+    Click 2 4
+    Wait 2
+    Shot '09f-one-window-left'
+    $left = @(@($notepad, $second) | Where-Object { -not $_.HasExited }).Count
+    Write-Output "after the close button of a preview: $left Notepad window(s) left, previews $(if (Previews) { 'still shown' } else { 'gone' })"
+    if ($left -ne 1) {
+        Write-Output 'the close button of a preview should close that one window'
+        $script:failed = $true
+    }
+}
+Point 5 60
+
 
 # The settings window, opened from the menu of the Start tile: Size all the
 # way up, then the dots under open apps switched off.

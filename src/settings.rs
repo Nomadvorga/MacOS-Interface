@@ -35,6 +35,8 @@ pub struct Settings {
     pub bounce: bool,
     /// Open apps have a dot under them.
     pub dots: bool,
+    /// Pointing at an app with several windows shows previews of them.
+    pub previews: bool,
     /// A menu bar along the top of the screen.
     pub bar: bool,
     /// The notification area's icons are shown in the menu bar.
@@ -58,6 +60,7 @@ impl Settings {
             hiding: number(KEY, w!("Hiding")) == Some(1),
             bounce: on(w!("Bounce")),
             dots: on(w!("Dots")),
+            previews: on(w!("Previews")),
             bar: on(w!("MenuBar")),
             tray: on(w!("Tray")),
             replace: on(w!("Replace")),
@@ -72,6 +75,7 @@ impl Settings {
         set_number(w!("Hiding"), self.hiding as u32);
         set_number(w!("Bounce"), self.bounce as u32);
         set_number(w!("Dots"), self.dots as u32);
+        set_number(w!("Previews"), self.previews as u32);
         set_number(w!("MenuBar"), self.bar as u32);
         set_number(w!("Tray"), self.tray as u32);
         set_number(w!("Replace"), self.replace as u32);

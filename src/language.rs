@@ -3,11 +3,52 @@
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME, LOCALE_SLOCALIZEDDISPLAYNAME};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyboardLayoutList, HKL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyboardLayout, GetKeyboardLayoutList, HKL, VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, PostMessageW, GUITHREADINFO,
-    WM_INPUTLANGCHANGEREQUEST,
+    RI_KEY_BREAK, WM_INPUTLANGCHANGEREQUEST,
 };
+
+/// Has Windows tell `hwnd`, with `WM_INPUT`, of every key pressed while
+/// another app has the keyboard, or stops that. Windows says nothing when
+/// the user switches the language from the keyboard, but that takes keys.
+pub unsafe fn watch_keys(hwnd: HWND, on: bool) {
+    // Usage page 1, usage 6: keyboards.
+    let keyboards = RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: 6,
+        dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+        hwndTarget: if on { hwnd } else { HWND::default() },
+    };
+    let _ = RegisterRawInputDevices(&[keyboards], size_of::<RAWINPUTDEVICE>() as u32);
+}
+
+/// Whether this `WM_INPUT` says that one of the keys the language is
+/// switched with was let go: Shift, Ctrl, Alt, the Windows key or Caps Lock.
+pub unsafe fn may_have_switched(input: LPARAM) -> bool {
+    let mut key = RAWINPUT::default();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    let read = GetRawInputData(
+        HRAWINPUT(input.0 as *mut _),
+        RID_INPUT,
+        Some(&raw mut key as *mut _),
+        &mut size,
+        size_of::<RAWINPUTHEADER>() as u32,
+    );
+    if read == u32::MAX || key.header.dwType != RIM_TYPEKEYBOARD.0 {
+        return false;
+    }
+    let key = key.data.keyboard;
+    let switches = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_CAPITAL];
+    key.Flags as u32 & RI_KEY_BREAK != 0 && switches.iter().any(|switch| switch.0 == key.VKey)
+}
 
 /// The window that has the keyboard. Each window keeps its own language,
 /// and for some apps it is a window inside the one in front that counts.
