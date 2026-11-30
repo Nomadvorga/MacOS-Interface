@@ -1,0 +1,37 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beautiful-taskbar
+          path: target/release/beautiful-taskbar.exe
+          if-no-files-found: error
+      # Starts the dock over a colourful window and keeps a picture of the
+      # screen, so every build shows that the dock runs and what it looks like.
+      - name: Screenshot
+        shell: pwsh
+        run: .github/screenshot.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshot
+          path: dock.png

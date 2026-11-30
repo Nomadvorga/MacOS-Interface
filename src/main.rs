@@ -1,0 +1,18 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(not(windows), allow(dead_code))]
+
+#[cfg(windows)]
+mod dock;
+#[cfg(windows)]
+mod glass;
+mod layout;
+
+fn main() {
+    #[cfg(windows)]
+    if let Err(error) = dock::run() {
+        dock::report_error(&error);
+        std::process::exit(1);
+    }
+    #[cfg(not(windows))]
+    eprintln!("Beautiful Taskbar runs on Windows only");
+}
