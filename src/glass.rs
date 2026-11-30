@@ -28,18 +28,12 @@ const RIM: f32 = 1.5;
 /// `(position, opacity)` from the top of the glass to the bottom.
 type Fade = [(f32, f32); 3];
 
-/// The wash over the glass for each amount of glass the user can choose,
-/// from clear to tinted: white in the light look, black in the dark one.
-const LIGHT_WASH: [Fade; 3] = [
-    [(0.0, 0.14), (0.45, 0.05), (1.0, 0.10)],
-    [(0.0, 0.30), (0.45, 0.15), (1.0, 0.22)],
-    [(0.0, 0.66), (0.45, 0.54), (1.0, 0.60)],
-];
-const DARK_WASH: [Fade; 3] = [
-    [(0.0, 0.06), (0.45, 0.10), (1.0, 0.14)],
-    [(0.0, 0.26), (0.45, 0.32), (1.0, 0.38)],
-    [(0.0, 0.58), (0.45, 0.64), (1.0, 0.70)],
-];
+/// The wash over the glass at its clearest and at its most tinted: white in
+/// the light look, black in the dark one.
+const LIGHT_WASH: [Fade; 2] =
+    [[(0.0, 0.10), (0.45, 0.02), (1.0, 0.06)], [(0.0, 0.70), (0.45, 0.58), (1.0, 0.64)]];
+const DARK_WASH: [Fade; 2] =
+    [[(0.0, 0.03), (0.45, 0.06), (1.0, 0.10)], [(0.0, 0.62), (0.45, 0.68), (1.0, 0.74)]];
 /// Light caught by the rim: brightest along the top edge.
 const LIGHT_RIM: Fade = [(0.0, 0.80), (0.5, 0.18), (1.0, 0.45)];
 const DARK_RIM: Fade = [(0.0, 0.50), (0.5, 0.10), (1.0, 0.28)];
@@ -110,15 +104,19 @@ impl Glass {
         Ok(thickness)
     }
 
-    /// Colours the glass for the light or dark look; `amount` picks how
-    /// much of the screen behind shows through, 0 being the most.
-    pub fn look(&self, dark: bool, amount: usize) -> Result<()> {
-        let amount = amount.min(2);
-        let (shade, wash, rim) = match dark {
-            true => (0, &DARK_WASH[amount], &DARK_RIM),
-            false => (255, &LIGHT_WASH[amount], &LIGHT_RIM),
+    /// Colours the glass for the light or dark look. `amount` runs from 0,
+    /// clear, to 1, tinted so far that little of the screen behind shows.
+    pub fn look(&self, dark: bool, amount: f32) -> Result<()> {
+        let amount = amount.clamp(0.0, 1.0);
+        let (shade, [clear, tinted], rim) = match dark {
+            true => (0, &DARK_WASH, &DARK_RIM),
+            false => (255, &LIGHT_WASH, &LIGHT_RIM),
         };
-        self.wash.SetBrush(&downward(&self.compositor, shade, wash)?)?;
+        let mut wash = *clear;
+        for (stop, end) in wash.iter_mut().zip(tinted) {
+            stop.1 += (end.1 - stop.1) * amount;
+        }
+        self.wash.SetBrush(&downward(&self.compositor, shade, &wash)?)?;
         self.stroke.SetStrokeBrush(&downward(&self.compositor, 255, rim)?)
     }
 }

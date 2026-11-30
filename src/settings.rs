@@ -14,19 +14,31 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("BeautifulTaskbar");
 const THEME_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 
-/// Icon sizes at 100% display scale.
-pub const SIZES: [(&str, f32); 3] = [("Small", 40.0), ("Medium", 52.0), ("Large", 64.0)];
-/// How many times larger the icon under the pointer gets.
-pub const MAGNIFY: [(&str, f32); 4] =
-    [("Off", 1.0), ("Small", 1.35), ("Medium", 1.65), ("Large", 2.0)];
-pub const GLASS: [&str; 3] = ["Clear", "Regular", "Tinted"];
+/// The smallest and largest icon, at 100% display scale.
+const ICONS: (f32, f32) = (32.0, 80.0);
+/// How many times larger the icon under the pointer gets at most.
+const LARGEST_SWELL: f32 = 2.2;
+/// Where the magnification slider goes when magnification is switched on
+/// from the menu.
+pub const USUAL_MAGNIFY: f32 = 0.54;
 
 pub struct Settings {
-    pub size: usize,
-    pub magnify: usize,
-    pub glass: usize,
+    /// The three sliders, each from 0 to 1.
+    pub size: f32,
+    /// 0 is off.
+    pub magnify: f32,
+    /// From clear to tinted.
+    pub glass: f32,
     /// The dock slides off the screen while the pointer is away.
     pub hiding: bool,
+    /// The icon of a starting app jumps.
+    pub bounce: bool,
+    /// Open apps have a dot under them.
+    pub dots: bool,
+    /// A menu bar along the top of the screen.
+    pub bar: bool,
+    /// The notification area's icons are shown in the menu bar.
+    pub tray: bool,
     /// The dock stands in for the Windows taskbar, which is hidden.
     pub replace: bool,
     /// What the user keeps in the dock; `None` until the first start.
@@ -35,28 +47,49 @@ pub struct Settings {
 
 impl Settings {
     pub fn load() -> Settings {
-        let choice = |name: PCWSTR, count: usize, default: usize| {
-            number(KEY, name).map(|value| value as usize).filter(|&value| value < count).unwrap_or(default)
+        let slider = |name: PCWSTR, default: f32| {
+            number(KEY, name).map_or(default, |value| (value as f32 / 1000.0).clamp(0.0, 1.0))
         };
+        let on = |name: PCWSTR| number(KEY, name) != Some(0);
         Settings {
-            size: choice(w!("Size"), SIZES.len(), 1),
-            magnify: choice(w!("Magnify"), MAGNIFY.len(), 2),
-            glass: choice(w!("Glass"), GLASS.len(), 1),
+            size: slider(w!("DockSize"), 0.42),
+            magnify: slider(w!("DockMagnify"), USUAL_MAGNIFY),
+            glass: slider(w!("DockGlass"), 0.4),
             hiding: number(KEY, w!("Hiding")) == Some(1),
-            replace: number(KEY, w!("Replace")) != Some(0),
+            bounce: on(w!("Bounce")),
+            dots: on(w!("Dots")),
+            bar: on(w!("MenuBar")),
+            tray: on(w!("Tray")),
+            replace: on(w!("Replace")),
             pins: list(w!("Pins")),
         }
     }
 
     pub fn save(&self) {
-        set_number(w!("Size"), self.size as u32);
-        set_number(w!("Magnify"), self.magnify as u32);
-        set_number(w!("Glass"), self.glass as u32);
+        set_number(w!("DockSize"), (self.size * 1000.0).round() as u32);
+        set_number(w!("DockMagnify"), (self.magnify * 1000.0).round() as u32);
+        set_number(w!("DockGlass"), (self.glass * 1000.0).round() as u32);
         set_number(w!("Hiding"), self.hiding as u32);
+        set_number(w!("Bounce"), self.bounce as u32);
+        set_number(w!("Dots"), self.dots as u32);
+        set_number(w!("MenuBar"), self.bar as u32);
+        set_number(w!("Tray"), self.tray as u32);
         set_number(w!("Replace"), self.replace as u32);
         if let Some(pins) = &self.pins {
             set_list(w!("Pins"), pins);
         }
+    }
+}
+
+impl Settings {
+    /// Side of an icon at 100% display scale.
+    pub fn icon(&self) -> f32 {
+        (ICONS.0 + self.size * (ICONS.1 - ICONS.0)).round()
+    }
+
+    /// How many times larger the icon under the pointer gets; 1 is off.
+    pub fn swell(&self) -> f32 {
+        1.0 + self.magnify * (LARGEST_SWELL - 1.0)
     }
 }
 

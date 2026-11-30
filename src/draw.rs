@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_BITMAP_PROPERTIES1,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Direct3D::{
@@ -159,8 +159,9 @@ impl Painter {
         self.compositor.CreateSurfaceBrushWithSurface(&surface)
     }
 
-    pub unsafe fn icon(&self, pixels: &Pixels) -> Result<CompositionSurfaceBrush> {
-        self.picture(pixels.width as f32, pixels.height as f32, |context| {
+    /// `pixels` as a picture `side` pixels square.
+    pub unsafe fn icon(&self, pixels: &Pixels, side: f32) -> Result<CompositionSurfaceBrush> {
+        self.picture(side, side, |context| {
             let properties = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -176,7 +177,8 @@ impl Painter {
                 pixels.width * 4,
                 &properties,
             )?;
-            context.DrawBitmap(&bitmap, None, 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            let whole = D2D_RECT_F { left: 0.0, top: 0.0, right: side, bottom: side };
+            context.DrawBitmap(&bitmap, Some(&whole), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
             Ok(())
         })
     }

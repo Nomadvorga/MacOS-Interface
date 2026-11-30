@@ -11,6 +11,8 @@ mod draw;
 mod glass;
 mod layout;
 #[cfg(windows)]
+mod prefs;
+#[cfg(windows)]
 mod scene;
 #[cfg(windows)]
 mod settings;

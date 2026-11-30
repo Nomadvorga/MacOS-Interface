@@ -26,7 +26,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -303,11 +303,16 @@ pub unsafe fn open(own: HWND, known: &mut Known) -> Vec<Open> {
 
     let mut apps: Vec<Open> = Vec::new();
     let mut seen: Vec<u32> = Vec::new();
+    let this = GetCurrentProcessId();
     for hwnd in all {
         if hwnd == own || !is_app_window(hwnd) {
             continue;
         }
         let mut process = process_of(hwnd);
+        // The dock's own windows, such as its settings, are not apps.
+        if process == this {
+            continue;
+        }
         let host = known.entry(process).or_insert_with(|| identify(process)).clone();
         seen.push(process);
         // Store apps live in a window owned by a host program; the app

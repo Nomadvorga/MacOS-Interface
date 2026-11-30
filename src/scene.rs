@@ -7,6 +7,10 @@
 //! formula in Rust. So following the pointer costs this program one number
 //! per mouse move, and every motion runs at the screen's own rate.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use windows::core::{h, Interface, Result, HSTRING};
 use windows::Foundation::TimeSpan;
 use windows::Win32::Foundation::HWND;
@@ -19,7 +23,7 @@ use windows::UI::Composition::{
 use windows_numerics::{Vector2, Vector3};
 
 use crate::apps;
-use crate::draw::Painter;
+use crate::draw::{Painter, Pixels};
 use crate::glass::Glass;
 use crate::layout::Plan;
 
@@ -32,6 +36,9 @@ const JUMP: i64 = 6_400_000;
 const LAND: i64 = 1_800_000;
 /// A starting app's icon stops jumping after this many jumps.
 const JUMPS: i32 = 14;
+/// The shell is asked for icons this many pixels square, its largest kind,
+/// and they are scaled down from that.
+const SOURCE: u32 = 256;
 
 /// What an item looks like.
 pub enum Art<'a> {
@@ -52,9 +59,12 @@ pub struct Piece<'a> {
 #[derive(Clone, Copy, PartialEq)]
 pub struct Look {
     pub dark: bool,
-    pub glass: usize,
+    /// From 0, clear, to 1, tinted.
+    pub glass: f32,
     pub scale: f32,
     pub magnify: f32,
+    /// Open apps have a dot under them.
+    pub dots: bool,
 }
 
 struct Tile {
@@ -88,6 +98,10 @@ pub struct Scene {
     plan: Option<Plan>,
     look: Look,
     dot: Option<CompositionSurfaceBrush>,
+    /// Icons as the shell gave them, kept while `keeping` so that the dock
+    /// can be rebuilt many times a second as a slider moves.
+    icons: RefCell<HashMap<String, Rc<Pixels>>>,
+    keeping: Cell<bool>,
     ease: CompositionEasingFunction,
     rise: CompositionEasingFunction,
     fall: CompositionEasingFunction,
@@ -154,6 +168,8 @@ impl Scene {
             plan: None,
             look,
             dot: None,
+            icons: RefCell::new(HashMap::new()),
+            keeping: Cell::new(false),
             ease: curve(0.25, 0.1, 0.25, 1.0)?,
             // Thrown up and pulled back down, as by gravity.
             rise: curve(0.2, 0.6, 0.35, 1.0)?,
@@ -218,6 +234,31 @@ impl Scene {
         self.glass.look(look.dark, look.glass)
     }
 
+    /// Changes only how clear the glass is, which needs nothing rebuilt.
+    pub fn tint(&mut self, glass: f32) -> Result<()> {
+        self.look.glass = glass;
+        self.glass.look(self.look.dark, glass)
+    }
+
+    /// Keeps the icons the shell hands over, or lets them go again.
+    pub fn keep_icons(&self, keep: bool) {
+        self.keeping.set(keep);
+        if !keep {
+            self.icons.borrow_mut().clear();
+        }
+    }
+
+    unsafe fn shell_icon(&self, id: &str) -> Option<Rc<Pixels>> {
+        if let Some(kept) = self.icons.borrow().get(id) {
+            return Some(kept.clone());
+        }
+        let icon = Rc::new(apps::icon(id, SOURCE)?);
+        if self.keeping.get() {
+            self.icons.borrow_mut().insert(id.to_string(), icon.clone());
+        }
+        Some(icon)
+    }
+
     /// Shows these items, laid out by `plan`. Items already shown keep their
     /// pictures and glide to their new places if `animate`; new ones grow
     /// in and missing ones shrink away.
@@ -252,7 +293,7 @@ impl Scene {
                 }
             };
             if let Some(dot) = &tile.dot {
-                dot.SetOpacity(if piece.running { 1.0 } else { 0.0 })?;
+                dot.SetOpacity(if piece.running && self.look.dots { 1.0 } else { 0.0 })?;
             }
             self.tiles.push(tile);
         }
@@ -345,7 +386,7 @@ impl Scene {
         let picture = match piece.art {
             Art::Start => self.painter.start(finest).ok(),
             Art::Shell(id) => {
-                apps::icon(id, finest as u32).and_then(|pixels| self.painter.icon(&pixels).ok())
+                self.shell_icon(id).and_then(|pixels| self.painter.icon(&pixels, finest).ok())
             }
             Art::Divider => None,
         };
@@ -446,7 +487,7 @@ impl Scene {
 
     pub fn running(&self, index: usize, running: bool) -> Result<()> {
         match self.tiles.get(index).and_then(|tile| tile.dot.as_ref()) {
-            Some(dot) => self.fade(&dot.cast()?, if running { 1.0 } else { 0.0 }, SWELL),
+            Some(dot) => self.fade(&dot.cast()?, if running && self.look.dots { 1.0 } else { 0.0 }, SWELL),
             None => Ok(()),
         }
     }

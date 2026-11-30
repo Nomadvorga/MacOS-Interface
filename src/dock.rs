@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
     ShowWindow, TrackPopupMenu, HMENU, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MA_NOACTIVATE,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SW_HIDE,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SW_HIDE,
     SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
     WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP,
@@ -54,7 +54,8 @@ use crate::apps::{self, Known};
 use crate::draw::Painter;
 use crate::layout::{self, Kind, Plan, Style};
 use crate::scene::{Art, Look, Piece, Scene};
-use crate::settings::{self, Settings, GLASS, MAGNIFY, SIZES};
+use crate::prefs::{self, Change, Values};
+use crate::settings::{self, Settings, USUAL_MAGNIFY};
 use crate::taskbar;
 
 const CLASS: PCWSTR = w!("BeautifulTaskbar");
@@ -92,13 +93,10 @@ const CMD_KEEP: usize = 2;
 const CMD_CLOSE: usize = 3;
 const CMD_EMPTY: usize = 4;
 const CMD_HIDING: usize = 10;
-const CMD_REPLACE: usize = 11;
-const CMD_AUTOSTART: usize = 12;
 const CMD_QUIT: usize = 13;
 const CMD_TASKS: usize = 14;
-const CMD_SIZE: usize = 100;
-const CMD_MAGNIFY: usize = 200;
-const CMD_GLASS: usize = 300;
+const CMD_MAGNIFY: usize = 15;
+const CMD_SETTINGS: usize = 16;
 /// The first of an app's windows in its menu.
 const CMD_WINDOW: usize = 400;
 /// How far the pointer travels with the button down before an icon is
@@ -153,6 +151,7 @@ enum Then {
     StartMenu,
     EmptyBin,
     Visible(bool),
+    Settings(Values, bool, f32),
     Quit,
 }
 
@@ -188,6 +187,8 @@ struct Dock {
     /// The windows listed in the open menu, in its order.
     menu_windows: Vec<HWND>,
     drag: Option<Drag>,
+    /// A slider in the settings window is being moved.
+    adjusting: bool,
     shell_changed: u32,
     shell_restarted: u32,
 }
@@ -264,7 +265,13 @@ pub fn run() -> Result<()> {
 
         let settings = Settings::load();
         let dark = !settings::light_theme();
-        let look = Look { dark, glass: settings.glass, scale: 1.0, magnify: MAGNIFY[settings.magnify].1 };
+        let look = Look {
+            dark,
+            glass: settings.glass,
+            scale: 1.0,
+            magnify: settings.swell(),
+            dots: settings.dots,
+        };
         let scene = Scene::new(&compositor, painter, look)?;
         target.SetRoot(scene.visual())?;
 
@@ -297,6 +304,7 @@ pub fn run() -> Result<()> {
             menu_for: None,
             menu_windows: Vec::new(),
             drag: None,
+            adjusting: false,
             shell_changed,
             shell_restarted,
         };
@@ -455,7 +463,8 @@ impl Dock {
             dark: self.dark,
             glass: self.settings.glass,
             scale: self.scale,
-            magnify: MAGNIFY[self.settings.magnify].1,
+            magnify: self.settings.swell(),
+            dots: self.settings.dots,
         }
     }
 
@@ -535,8 +544,8 @@ impl Dock {
             .map(|item| if item.what == What::Divider { Kind::Divider } else { Kind::Icon })
             .collect();
         let style = Style {
-            icon: SIZES[self.settings.size].1,
-            magnify: MAGNIFY[self.settings.magnify].1,
+            icon: self.settings.icon(),
+            magnify: self.settings.swell(),
             scale: self.scale,
         };
         let width = (self.screen.right - self.screen.left) as f32;
@@ -576,6 +585,10 @@ impl Dock {
                 taskbar::join(self.hwnd, WM_BAR);
             }
             if self.settings.replace { self.screen.bottom } else { self.free.bottom }
+        } else if self.adjusting {
+            // Every other window would be resized with each step of the
+            // slider; the strip is settled when the slider is let go.
+            self.kept.map_or(self.screen.bottom, |strip| strip.bottom)
         } else {
             let wanted = RECT { top: self.screen.bottom - self.plan.strip(), ..self.screen };
             let strip = taskbar::offer(self.hwnd, wanted);
@@ -732,7 +745,9 @@ impl Dock {
         let item = self.items.get(index)?;
         if item.windows.is_empty() && !self.starting.iter().any(|(key, _)| key == &item.key) {
             self.starting.push((item.key.clone(), Instant::now()));
-            tried(self.scene.jump(&item.key, true));
+            if self.settings.bounce {
+                tried(self.scene.jump(&item.key, true));
+            }
             self.shape();
             SetTimer(Some(self.hwnd), TIMER_LOOK, 1000, None);
         }
@@ -747,13 +762,6 @@ impl Dock {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         };
         let tick = |on: bool| if on { MF_CHECKED } else { MF_STRING };
-        let choices = |menu: HMENU, title: &str, first: usize, names: &[&str], chosen: usize| {
-            let Ok(list) = CreatePopupMenu() else { return };
-            for (index, name) in names.iter().enumerate() {
-                add(list, tick(index == chosen), first + index, name);
-            }
-            add(menu, MF_POPUP, list.0 as usize, title);
-        };
 
         let menu = CreatePopupMenu().unwrap_or_default();
         let item = index.and_then(|index| self.items.get(index));
@@ -798,14 +806,11 @@ impl Dock {
             _ => {}
         }
 
+        // The rest is the Mac's own dock menu.
         add(menu, MF_STRING, CMD_HIDING, if self.settings.hiding { "Turn Hiding Off" } else { "Turn Hiding On" });
-        let names = |list: &[(&'static str, f32)]| list.iter().map(|(name, _)| *name).collect::<Vec<_>>();
-        choices(menu, "Magnification", CMD_MAGNIFY, &names(&MAGNIFY), self.settings.magnify);
-        choices(menu, "Size", CMD_SIZE, &names(&SIZES), self.settings.size);
-        choices(menu, "Glass", CMD_GLASS, &GLASS, self.settings.glass);
-        line(menu);
-        add(menu, tick(self.settings.replace), CMD_REPLACE, "Hide the Windows Taskbar");
-        add(menu, tick(settings::autostart()), CMD_AUTOSTART, "Start with Windows");
+        let magnified = self.settings.magnify > 0.0;
+        add(menu, MF_STRING, CMD_MAGNIFY, if magnified { "Turn Magnification Off" } else { "Turn Magnification On" });
+        add(menu, MF_STRING, CMD_SETTINGS, "Dock Settings…");
         line(menu);
         add(menu, MF_STRING, CMD_TASKS, "Task Manager");
         add(menu, MF_STRING, CMD_QUIT, "Quit Beautiful Taskbar");
@@ -833,49 +838,99 @@ impl Dock {
             }
             CMD_CLOSE => return Some(Then::Close(self.items.get(index?)?.windows.clone())),
             CMD_EMPTY => return Some(Then::EmptyBin),
-            CMD_HIDING => {
-                self.settings.hiding = !self.settings.hiding;
+            CMD_HIDING => self.adjust(Change::Switch(prefs::HIDING, !self.settings.hiding)),
+            CMD_MAGNIFY => {
+                let magnify = if self.settings.magnify > 0.0 { 0.0 } else { USUAL_MAGNIFY };
+                self.adjust(Change::Slider(prefs::MAGNIFY, magnify));
                 self.settings.save();
-                let _ = KillTimer(Some(self.hwnd), TIMER_TUCK);
-                if self.settings.hiding {
-                    SetTimer(Some(self.hwnd), TIMER_TUCK, TUCK_AFTER, None);
-                } else if self.tucked {
-                    self.tucked = false;
-                    tried(self.scene.tuck(false));
-                }
-                self.stand();
             }
-            CMD_REPLACE => {
-                self.settings.replace = !self.settings.replace;
-                self.settings.save();
-                match self.settings.replace {
-                    true => taskbar::hide(),
-                    false => taskbar::show(),
-                }
-                self.measure();
-                self.stand();
-            }
-            CMD_AUTOSTART => settings::set_autostart(!settings::autostart()),
+            CMD_SETTINGS => return Some(Then::Settings(self.values(), self.dark, self.scale)),
             CMD_QUIT => return Some(Then::Quit),
             CMD_TASKS => return Some(Then::Open("taskmgr.exe".to_string())),
             _ if command >= CMD_WINDOW => {
                 return self.menu_windows.get(command - CMD_WINDOW).map(|&window| Then::Forward(window));
             }
-            _ => {
-                if (CMD_SIZE..CMD_SIZE + SIZES.len()).contains(&command) {
-                    self.settings.size = command - CMD_SIZE;
-                } else if (CMD_MAGNIFY..CMD_MAGNIFY + MAGNIFY.len()).contains(&command) {
-                    self.settings.magnify = command - CMD_MAGNIFY;
-                } else if (CMD_GLASS..CMD_GLASS + GLASS.len()).contains(&command) {
-                    self.settings.glass = command - CMD_GLASS;
-                } else {
-                    return None;
-                }
-                self.settings.save();
-                self.restyle();
-            }
+            _ => {}
         }
         None
+    }
+
+    /// The settings as the settings window shows them.
+    fn values(&self) -> Values {
+        let mut switches = [false; 7];
+        switches[prefs::HIDING] = self.settings.hiding;
+        switches[prefs::BOUNCE] = self.settings.bounce;
+        switches[prefs::DOTS] = self.settings.dots;
+        switches[prefs::BAR] = self.settings.bar;
+        switches[prefs::TRAY] = self.settings.tray;
+        switches[prefs::REPLACE] = self.settings.replace;
+        switches[prefs::AUTOSTART] = settings::autostart();
+        Values { sliders: [self.settings.size, self.settings.magnify, self.settings.glass], switches }
+    }
+
+    /// Takes up a change to the settings, from the settings window or the
+    /// menu.
+    unsafe fn adjust(&mut self, change: Change) {
+        match change {
+            Change::Slider(prefs::SIZE, value) => {
+                self.settings.size = value;
+                self.restyle();
+            }
+            Change::Slider(prefs::MAGNIFY, value) => {
+                self.settings.magnify = value;
+                self.restyle();
+            }
+            Change::Slider(_, value) => {
+                self.settings.glass = value;
+                tried(self.scene.tint(value));
+            }
+            Change::Holding(held) => {
+                self.adjusting = held;
+                if !held {
+                    self.settings.save();
+                    self.stand();
+                }
+            }
+            Change::Closed => {
+                self.adjusting = false;
+                self.scene.keep_icons(false);
+                self.settings.save();
+            }
+            Change::Switch(which, on) => {
+                match which {
+                    prefs::HIDING => {
+                        self.settings.hiding = on;
+                        let _ = KillTimer(Some(self.hwnd), TIMER_TUCK);
+                        if on {
+                            SetTimer(Some(self.hwnd), TIMER_TUCK, TUCK_AFTER, None);
+                        } else if self.tucked {
+                            self.tucked = false;
+                            tried(self.scene.tuck(false));
+                        }
+                        self.stand();
+                    }
+                    prefs::BOUNCE => self.settings.bounce = on,
+                    prefs::DOTS => {
+                        self.settings.dots = on;
+                        self.restyle();
+                    }
+                    prefs::BAR => self.settings.bar = on,
+                    prefs::TRAY => self.settings.tray = on,
+                    prefs::REPLACE => {
+                        self.settings.replace = on;
+                        match on {
+                            true => taskbar::hide(),
+                            false => taskbar::show(),
+                        }
+                        self.measure();
+                        self.stand();
+                    }
+                    prefs::AUTOSTART => settings::set_autostart(on),
+                    _ => {}
+                }
+                self.settings.save();
+            }
+        }
     }
 
     /// Builds the scene anew after a change to how it looks.
@@ -1012,6 +1067,7 @@ impl Dock {
     }
 
     unsafe fn shut_down(&mut self) {
+        prefs::close();
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray_icon(self.hwnd));
         taskbar::leave(self.hwnd);
         if self.settings.replace {
@@ -1047,6 +1103,11 @@ fn with_dock<T>(work: impl FnOnce(&mut Dock) -> T) -> Option<T> {
     DOCK.with(|dock| dock.try_borrow_mut().ok().and_then(|mut dock| dock.as_mut().map(work)))
 }
 
+/// The settings window's way of telling the dock what the user changed.
+fn settings_changed(change: Change) {
+    with_dock(|dock| unsafe { dock.adjust(change) });
+}
+
 unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
     match then {
         Then::Menu(menu) => {
@@ -1066,7 +1127,11 @@ unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
             );
             let _ = DestroyMenu(menu);
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            return with_dock(|dock| dock.command(command.0 as usize)).flatten();
+            let then = with_dock(|dock| dock.command(command.0 as usize)).flatten();
+            if let Some(values) = with_dock(|dock| dock.values()) {
+                prefs::show(values);
+            }
+            return then;
         }
         Then::Open(id) => apps::start(&id),
         Then::Forward(window) => apps::bring_forward(window),
@@ -1076,6 +1141,16 @@ unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
         Then::EmptyBin => apps::empty_bin(hwnd),
         Then::Visible(visible) => {
             let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+        Then::Settings(values, dark, scale) => {
+            match prefs::open(values, dark, scale, settings_changed) {
+                // Sliders rebuild the dock at every step; keeping the icons
+                // at hand makes that quick.
+                Ok(()) => {
+                    with_dock(|dock| dock.scene.keep_icons(true));
+                }
+                Err(error) => note(&format!("{error:?}")),
+            }
         }
         Then::Quit => {
             let _ = DestroyWindow(hwnd);

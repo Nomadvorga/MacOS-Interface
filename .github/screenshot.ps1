@@ -9,6 +9,7 @@ Add-Type -Namespace Native -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
 [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int size);
+[DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr window, ref System.Drawing.Point point);
 '@
 $program = 'target\release\beautiful-taskbar.exe'
 $notes = 'target\release\beautiful-taskbar-error.txt'
@@ -39,6 +40,12 @@ function Click($down, $up) {
     [Native.Win]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
     Wait 0.1
     [Native.Win]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
+}
+# Points at a place inside a window, given from the top left of its contents.
+function Point-In($window, $x, $y) {
+    $place = New-Object System.Drawing.Point $x, $y
+    [Native.Win]::ClientToScreen($window, [ref]$place) | Out-Null
+    Point $place.X $place.Y
 }
 function Front {
     $title = New-Object System.Text.StringBuilder 200
@@ -161,6 +168,35 @@ Wait 1
 Point 5 5
 Shot '09b-notepad-moved-to-the-front'
 
+# The settings window, opened from the menu of the Start tile: Size all the
+# way up, then the dots under open apps switched off.
+Point ($middle - 180) $row
+Click 8 16
+Wait 1
+[System.Windows.Forms.SendKeys]::SendWait('{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}')
+Wait 2
+$settings = [Native.Win]::FindWindow('BeautifulTaskbarSettings', $null)
+Desktop 'with the settings open'
+Shot '09c-settings'
+if ($settings -eq [IntPtr]::Zero) {
+    Write-Output 'the settings window did not open'
+    $script:failed = $true
+} else {
+    Point-In $settings 450 43
+    Click 2 4
+    Wait 1
+    Point-In $settings 445 315
+    Click 2 4
+    Wait 1
+    Point-In $settings 250 520
+    Shot '09d-largest-and-no-dots'
+    $now = Get-ItemProperty $choices
+    Write-Output "settings saved: size $($now.DockSize), dots $($now.Dots)"
+    [System.Windows.Forms.SendKeys]::SendWait('%{F4}')
+    Wait 1
+}
+Point 5 5
+
 $script:dock.Refresh()
 Write-Output ('so far: {0:N1} MB of memory, {1:N0} ms of processor time' -f ($script:dock.WorkingSet64 / 1MB), $script:dock.TotalProcessorTime.TotalMilliseconds)
 $before = $script:dock.TotalProcessorTime.TotalMilliseconds
@@ -175,9 +211,10 @@ Desktop 'after quitting'
 # and the Windows taskbar left alone.
 $light = (Get-ItemProperty $theme -ErrorAction SilentlyContinue).SystemUsesLightTheme
 Set-ItemProperty $theme SystemUsesLightTheme ([int](-not $light)) -Type DWord
-Set-ItemProperty $choices Size 2 -Type DWord
-Set-ItemProperty $choices Magnify 3 -Type DWord
-Set-ItemProperty $choices Glass 2 -Type DWord
+Set-ItemProperty $choices DockSize 700 -Type DWord
+Set-ItemProperty $choices DockMagnify 1000 -Type DWord
+Set-ItemProperty $choices DockGlass 1000 -Type DWord
+Set-ItemProperty $choices Dots 1 -Type DWord
 Set-ItemProperty $choices Replace 0 -Type DWord
 Start-Dock
 Desktop 'beside the Windows taskbar'
@@ -190,9 +227,9 @@ Set-ItemProperty $theme SystemUsesLightTheme ([int]$light) -Type DWord
 
 # 3. Small icons, no magnification, clear glass, and hiding: the dock slides
 # away until the pointer touches the bottom of the screen.
-Set-ItemProperty $choices Size 0 -Type DWord
-Set-ItemProperty $choices Magnify 0 -Type DWord
-Set-ItemProperty $choices Glass 0 -Type DWord
+Set-ItemProperty $choices DockSize 150 -Type DWord
+Set-ItemProperty $choices DockMagnify 0 -Type DWord
+Set-ItemProperty $choices DockGlass 0 -Type DWord
 Set-ItemProperty $choices Replace 1 -Type DWord
 Set-ItemProperty $choices Hiding 1 -Type DWord
 Start-Dock
