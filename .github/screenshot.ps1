@@ -139,6 +139,20 @@ Start-Dock
 Desktop 'with the dock' 'hidden' ($screen.Height - 30 - 84)
 Shot '01-rest'
 
+# The mark at the left end opens the system menu; closing it gives the
+# keyboard back to the app that had it.
+$had = Front
+Point 22 14
+Click 2 4
+Wait 1
+Shot '01c-system-menu'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Wait 0.5
+if ((Front) -ne $had) {
+    Write-Output "after the system menu: '$(Front)' is in front instead of '$had'"
+    $script:failed = $true
+}
+
 # A program's icon in the notification area must turn up in the menu bar,
 # and a click on it there must reach the program.
 if ([Native.Win]::FindWindow('BeautifulTaskbarMenuBar', 'Menu Bar') -eq [IntPtr]::Zero) {
@@ -164,19 +178,6 @@ if ($script:clicks -eq 0) {
     $script:failed = $true
 } else {
     Write-Output "the icon in the menu bar passed a click on to its program (pointer at $x)"
-}
-# The mark at the left end opens the system menu; closing it gives the
-# keyboard back to the app that had it.
-$had = Front
-Point 22 14
-Click 2 4
-Wait 1
-Shot '01c-system-menu'
-[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-Wait 0.5
-if ((Front) -ne $had) {
-    Write-Output "after the system menu: '$(Front)' is in front instead of '$had'"
-    $script:failed = $true
 }
 $icon.Visible = $false
 $icon.Dispose()
