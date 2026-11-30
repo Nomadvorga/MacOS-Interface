@@ -29,6 +29,14 @@ fn message(hwnd: HWND) -> APPBARDATA {
     APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() }
 }
 
+/// Says something to the taskbar as a bar at the screen edge. Windows hands
+/// this to the first window named like the taskbar, and when that is this
+/// program's own stand-in the taskbar's answer is lost on the way, so the
+/// stand-in steps behind the taskbar meanwhile.
+unsafe fn ask(what: u32, data: &mut APPBARDATA) -> usize {
+    tray::aside(|| SHAppBarMessage(what, data))
+}
+
 /// The taskbar on the main screen first, then those on the other screens.
 unsafe fn bars() -> Vec<HWND> {
     let mut bars = Vec::new();
@@ -74,12 +82,12 @@ pub unsafe fn hide() {
     if let Some(&main) = bars.first() {
         // A taskbar set to hide itself keeps no strip of the screen.
         let mut data = message(main);
-        let state = SHAppBarMessage(ABM_GETSTATE, &mut data) as u32;
+        let state = ask(ABM_GETSTATE, &mut data) as u32;
         if settings::taskbar_state().is_none() {
             settings::remember_taskbar_state(Some(state));
         }
         data.lParam = LPARAM((state | ABS_AUTOHIDE) as isize);
-        SHAppBarMessage(ABM_SETSTATE, &mut data);
+        ask(ABM_SETSTATE, &mut data);
 
         let mut explorer = 0u32;
         GetWindowThreadProcessId(main, Some(&mut explorer));
@@ -108,7 +116,7 @@ pub unsafe fn show() {
     if let (Some(state), Some(&main)) = (settings::taskbar_state(), bars.first()) {
         let mut data = message(main);
         data.lParam = LPARAM(state as isize);
-        SHAppBarMessage(ABM_SETSTATE, &mut data);
+        ask(ABM_SETSTATE, &mut data);
     }
     settings::remember_taskbar_state(None);
     for bar in bars {
@@ -121,11 +129,11 @@ pub unsafe fn show() {
 pub unsafe fn join(hwnd: HWND, notice: u32) {
     let mut data = message(hwnd);
     data.uCallbackMessage = notice;
-    SHAppBarMessage(ABM_NEW, &mut data);
+    ask(ABM_NEW, &mut data);
 }
 
 pub unsafe fn leave(hwnd: HWND) {
-    SHAppBarMessage(ABM_REMOVE, &mut message(hwnd));
+    ask(ABM_REMOVE, &mut message(hwnd));
 }
 
 /// Where along the bottom of the screen, or the top, a strip `wanted` could
@@ -134,7 +142,7 @@ pub unsafe fn offer(hwnd: HWND, wanted: RECT, top: bool) -> RECT {
     let mut data = message(hwnd);
     data.uEdge = if top { ABE_TOP } else { ABE_BOTTOM };
     data.rc = wanted;
-    SHAppBarMessage(ABM_QUERYPOS, &mut data);
+    ask(ABM_QUERYPOS, &mut data);
     let tall = wanted.bottom - wanted.top;
     match top {
         true => RECT { bottom: data.rc.top + tall, ..data.rc },
@@ -147,5 +155,5 @@ pub unsafe fn keep(hwnd: HWND, strip: RECT, top: bool) {
     let mut data = message(hwnd);
     data.uEdge = if top { ABE_TOP } else { ABE_BOTTOM };
     data.rc = strip;
-    SHAppBarMessage(ABM_SETPOS, &mut data);
+    ask(ABM_SETPOS, &mut data);
 }

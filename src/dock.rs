@@ -40,7 +40,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, KillTimer,
-    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+    IsWindow, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
     MessageBoxW, ShowWindow, TrackPopupMenu, HMENU, IDYES, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO,
     TPM_TOPALIGN, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MA_NOACTIVATE,
@@ -567,14 +567,20 @@ impl Dock {
         // The menu bar names the app in front.
         let front = GetForegroundWindow();
         let in_front = self.items.iter().find(|item| item.windows.contains(&front));
-        self.front = in_front.map(|item| item.key.clone());
-        if let Some(bar) = &mut self.bar {
+        // While one of the dock's own menus is open the app stays the same.
+        let menu = front == self.hwnd || self.bar.as_ref().is_some_and(|bar| bar.window() == front);
+        if !menu {
+            self.front = in_front.map(|item| item.key.clone());
+        }
+        if let Some(bar) = self.bar.as_mut().filter(|_| !menu) {
             let name = match in_front {
                 Some(item) => item.name.as_str(),
                 None if apps::ours(front) => "Beautiful Taskbar",
                 None => "Desktop",
             };
             tried(bar.app(name));
+        }
+        if let Some(bar) = &mut self.bar {
             // Keep hearing about the notification area's icons, and drop
             // those of programs that have gone.
             tray::stay_first();
@@ -1344,6 +1350,7 @@ unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
             let _ = GetCursorPos(&mut cursor);
             // Without this the menu does not close when the user clicks
             // elsewhere.
+            let before = GetForegroundWindow();
             let _ = SetForegroundWindow(hwnd);
             let command = TrackPopupMenu(
                 menu,
@@ -1356,6 +1363,10 @@ unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
             );
             let _ = DestroyMenu(menu);
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            // The app that was in use gets the keyboard back.
+            if before != hwnd && GetForegroundWindow() == hwnd && IsWindow(Some(before)).as_bool() {
+                let _ = SetForegroundWindow(before);
+            }
             let then = with_dock(|dock| dock.command(command.0 as usize)).flatten();
             if let Some(values) = with_dock(|dock| dock.values()) {
                 prefs::show(values);

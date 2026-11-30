@@ -67,13 +67,17 @@ function Taskbar {
 }
 # What a person would notice about the desktop around the dock. Fails when
 # the Windows taskbar is not in the state it should be in by then.
-function Desktop($when, $expected) {
+function Desktop($when, $expected, $room) {
     $bar = Taskbar
     $taskbar = if ($bar -eq [IntPtr]::Zero) { 'missing' } elseif ([Native.Win]::IsWindowVisible($bar)) { 'shown' } else { 'hidden' }
     $free = [System.Windows.Forms.SystemInformation]::WorkingArea
     Write-Output "${when}: Windows taskbar $taskbar, room for windows $($free.Width) x $($free.Height), in front: $(Front)"
     if ($taskbar -ne $expected) {
         Write-Output "${when}: the Windows taskbar should be $expected"
+        $script:failed = $true
+    }
+    if ($room -and $free.Height -ne $room) {
+        Write-Output "${when}: the room for windows should be $room high"
         $script:failed = $true
     }
 }
@@ -132,7 +136,7 @@ Point 5 60
 Remove-Item $choices -Recurse -ErrorAction SilentlyContinue
 Desktop 'before the dock' 'shown'
 Start-Dock
-Desktop 'with the dock' 'hidden'
+Desktop 'with the dock' 'hidden' ($screen.Height - 30 - 84)
 Shot '01-rest'
 
 # A program's icon in the notification area must turn up in the menu bar,
@@ -161,13 +165,19 @@ if ($script:clicks -eq 0) {
 } else {
     Write-Output "the icon in the menu bar passed a click on to its program (pointer at $x)"
 }
-# The mark at the left end opens the system menu.
+# The mark at the left end opens the system menu; closing it gives the
+# keyboard back to the app that had it.
+$had = Front
 Point 22 14
 Click 2 4
 Wait 1
 Shot '01c-system-menu'
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Wait 0.5
+if ((Front) -ne $had) {
+    Write-Output "after the system menu: '$(Front)' is in front instead of '$had'"
+    $script:failed = $true
+}
 $icon.Visible = $false
 $icon.Dispose()
 Point 5 60
@@ -245,6 +255,8 @@ if ($settings -eq [IntPtr]::Zero) {
     Wait 1
     Point-In $settings 250 520
     Shot '09d-largest-and-no-dots'
+    # The larger dock keeps a taller strip of the screen for itself.
+    Desktop 'with the largest size' 'hidden' ($screen.Height - 30 - 119)
     $now = Get-ItemProperty $choices
     Write-Output "settings saved: size $($now.DockSize), dots $($now.Dots)"
     if ($now.DockSize -lt 900 -or $now.Dots -ne 0) {
@@ -264,7 +276,7 @@ $script:dock.Refresh()
 Write-Output ('8 idle seconds: {0:N0} ms of processor time, {1:N1} MB of memory afterwards' -f ($script:dock.TotalProcessorTime.TotalMilliseconds - $before), ($script:dock.WorkingSet64 / 1MB))
 Write-Output "kept in the dock: $((Get-ItemProperty $choices -ErrorAction SilentlyContinue).Pins -join ' | ')"
 Stop-Dock 'first run'
-Desktop 'after quitting' 'shown'
+Desktop 'after quitting' 'shown' ($screen.Height - 48)
 
 # 2. Large icons, most magnification, tinted glass, the other Windows look,
 # and the Windows taskbar left alone.
@@ -276,7 +288,7 @@ Set-ItemProperty $choices DockGlass 1000 -Type DWord
 Set-ItemProperty $choices Dots 1 -Type DWord
 Set-ItemProperty $choices Replace 0 -Type DWord
 Start-Dock
-Desktop 'beside the Windows taskbar' 'shown'
+Desktop 'beside the Windows taskbar' 'shown' ($screen.Height - 30 - 48 - 102)
 Shot '10-large-other-look'
 Point $middle ($screen.Height - 100)
 Shot '11-large-pointer'
@@ -292,7 +304,7 @@ Set-ItemProperty $choices DockGlass 0 -Type DWord
 Set-ItemProperty $choices Replace 1 -Type DWord
 Set-ItemProperty $choices Hiding 1 -Type DWord
 Start-Dock
-Desktop 'with a hiding dock' 'hidden'
+Desktop 'with a hiding dock' 'hidden' ($screen.Height - 30)
 Shot '12-hidden'
 Point $middle ($screen.Height - 1)
 Shot '13-back'
@@ -302,7 +314,7 @@ Point 5 60
 Wait 2
 Shot '15-hidden-again'
 Stop-Dock 'third run'
-Desktop 'at the end' 'shown'
+Desktop 'at the end' 'shown' ($screen.Height - 48)
 
 foreach ($pad in $notepad, $second) { if (-not $pad.HasExited) { $pad.Kill() } }
 if ($script:failed) { exit 1 }

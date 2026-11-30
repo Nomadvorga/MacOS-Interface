@@ -225,6 +225,17 @@ pub unsafe fn stay_first() {
     }
 }
 
+/// Runs `call` with the real taskbar as the first window of its name, for
+/// what has to reach the taskbar without passing through the stand-in.
+pub unsafe fn aside<T>(call: impl FnOnce() -> T) -> T {
+    let hwnd = TRAY.with(|tray| tray.try_borrow().ok().and_then(|tray| tray.as_ref().map(|tray| tray.hwnd)));
+    let (Some(hwnd), Some(real)) = (hwnd, real()) else { return call() };
+    let _ = SetWindowPos(hwnd, Some(real), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    let answer = call();
+    let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    answer
+}
+
 /// Forgets icons whose program went away without taking them back.
 /// Returns whether any were forgotten.
 pub unsafe fn tidy() -> bool {

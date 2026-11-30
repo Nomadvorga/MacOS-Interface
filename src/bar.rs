@@ -45,6 +45,12 @@ const TEXT: f32 = 13.0;
 const ICON: f32 = 16.0;
 const SWITCHES: f32 = 15.0;
 
+/// How tinted the bar is for a setting of the glass: never so clear that
+/// its words are lost against a wallpaper of their own colour.
+fn frosted(glass: f32) -> f32 {
+    0.7 + 0.3 * glass.clamp(0.0, 1.0)
+}
+
 /// A part of the bar that can be clicked.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Spot {
@@ -176,6 +182,10 @@ impl Bar {
         (HEIGHT * self.scale).round()
     }
 
+    pub fn window(&self) -> HWND {
+        self.hwnd
+    }
+
     /// Where the bar is on the screen, for programs that ask where the
     /// notification area is.
     pub fn place(&self) -> Option<RECT> {
@@ -205,14 +215,14 @@ impl Bar {
         );
         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
 
-        self.glass.look(dark, glass)?;
+        self.glass.look(dark, frosted(glass))?;
         self.glass.outline().SetSize(flat(self.width, tall as f32))?;
         self.paint()
     }
 
     /// Changes only how clear the glass is.
     pub fn tint(&self, glass: f32) -> Result<()> {
-        self.glass.look(self.dark, glass)
+        self.glass.look(self.dark, frosted(glass))
     }
 
     fn shade(&self) -> f32 {
