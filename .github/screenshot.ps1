@@ -12,6 +12,10 @@ Add-Type -Namespace Native -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int size);
 [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr window, ref System.Drawing.Point point);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr window, string name);
+[DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint thread);
+[DllImport("user32.dll")] public static extern int GetKeyboardLayoutList(int count, IntPtr list);
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr first, IntPtr second);
 '@
 $program = 'target\release\beautiful-taskbar.exe'
 $notes = 'target\release\beautiful-taskbar-error.txt'
@@ -126,6 +130,12 @@ $behind.StartPosition = 'Manual'
 $behind.Bounds = New-Object System.Drawing.Rectangle 0, 4, $screen.Width, ($screen.Height - 4)
 $behind.BackgroundImage = $picture
 $behind.Show()
+# A second keyboard language, for the menu bar to tell apart from the first.
+try {
+    Set-WinUserLanguageList -LanguageList en-US, ru-RU -Force -WarningAction SilentlyContinue
+} catch {
+    Write-Output "no second keyboard language: $_"
+}
 $notepad = Start-Process notepad -PassThru
 Wait 2
 $second = Start-Process notepad -PassThru
@@ -153,6 +163,44 @@ if ((Front) -ne $had) {
     $script:failed = $true
 }
 
+# The menu bar shows which language the app in front types in; its menu
+# switches it, and it follows when the language is switched elsewhere.
+$bar = [Native.Win]::FindWindow('BeautifulTaskbarMenuBar', 'Menu Bar')
+function Language-Shown {
+    $letters = [Native.Win]::GetProp($bar, 'BeautifulTaskbar.Language').ToInt64()
+    if ($letters -eq 0) { '' } else { "$([char]($letters -shr 16))$([char]($letters -band 0xffff))" }
+}
+function Language-Of($window) {
+    $owner = 0
+    $thread = [Native.Win]::GetWindowThreadProcessId($window, [ref]$owner)
+    '{0:x4}' -f ([Native.Win]::GetKeyboardLayout($thread).ToInt64() -band 0xffff)
+}
+function Language-Check($when, $letters, $code) {
+    Write-Output "${when}: the menu bar shows '$(Language-Shown)', the app in front types in $(Language-Of $typing)"
+    if ((Language-Shown) -ne $letters -or (Language-Of $typing) -ne $code) {
+        Write-Output "${when}: it should be '$letters' and $code"
+        $script:failed = $true
+    }
+}
+$typing = [Native.Win]::GetForegroundWindow()
+Language-Check 'keyboard at first' 'EN' '0409'
+if ([Native.Win]::GetKeyboardLayoutList(0, [IntPtr]::Zero) -lt 2) {
+    Write-Output 'this machine has one keyboard language only, so switching is not tried'
+} else {
+    Point ([Native.Win]::GetProp($bar, 'BeautifulTaskbar.LanguageAt').ToInt32()) 14
+    Click 2 4
+    Wait 1
+    Shot '01d-languages'
+    [System.Windows.Forms.SendKeys]::SendWait('{DOWN}{DOWN}{ENTER}')
+    Wait 1.5
+    Language-Check 'after picking the second language from the menu' 'RU' '0419'
+    Shot '01e-russian'
+    [Native.Win]::PostMessage($typing, 0x50, [IntPtr]::Zero, [IntPtr]0x04090409) | Out-Null
+    Wait 1.5
+    Language-Check 'after switching back from elsewhere' 'EN' '0409'
+}
+Point 5 60
+
 # A program's icon in the notification area must turn up in the menu bar,
 # and a click on it there must reach the program.
 if ([Native.Win]::FindWindow('BeautifulTaskbarMenuBar', 'Menu Bar') -eq [IntPtr]::Zero) {
@@ -167,7 +215,9 @@ $icon.add_MouseClick({ $script:clicks++ })
 $icon.Visible = $true
 Wait 2
 Shot '01b-menu-bar-with-an-icon'
-for ($x = $screen.Width - 228; $x -lt $screen.Width - 150 -and $script:clicks -eq 0; $x += 8) {
+# The newest icon is the last before the keyboard's language.
+$from = [Native.Win]::GetProp($bar, 'BeautifulTaskbar.LanguageAt').ToInt32() - 28
+for ($x = $from; $x -gt $from - 60 -and $script:clicks -eq 0; $x -= 6) {
     [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point $x, 14
     Wait 0.3
     Click 2 4

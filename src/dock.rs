@@ -56,6 +56,7 @@ use windows::UI::Composition::Compositor;
 use crate::apps::{self, Known};
 use crate::bar::{self, Bar, Spot};
 use crate::draw::Painter;
+use crate::language;
 use crate::layout::{self, Kind, Plan, Style};
 use crate::scene::{Art, Look, Piece, Scene};
 use crate::prefs::{self, Change, Values};
@@ -88,6 +89,7 @@ const TIMER_CLEAR: usize = 4;
 const TIMER_REST: usize = 5;
 
 const LOOK_AFTER: u32 = 150;
+const LANGUAGE_AFTER: u32 = 250;
 const SETTLE_AFTER: u32 = 320;
 const TUCK_AFTER: u32 = 700;
 const CLEAR_AFTER: u32 = 400;
@@ -111,6 +113,9 @@ const CMD_SIGN_OUT: usize = 23;
 const CMD_RESTART: usize = 24;
 const CMD_SHUT_DOWN: usize = 25;
 const CMD_HIDE: usize = 26;
+const CMD_KEYBOARD: usize = 27;
+/// The first of the keyboard's languages in their menu.
+const CMD_LANGUAGE: usize = 300;
 /// How long after asking programs for their notification-area icons the
 /// same call, which Explorer makes when it restarts, is taken to be the
 /// dock's own.
@@ -172,6 +177,8 @@ enum Then {
     WindowsKey(u8),
     /// A click on a notification-area icon; `true` for the right button.
     Icon(u64, bool),
+    /// This window is to type in this keyboard layout.
+    Language(HWND, isize),
     /// After the user says yes to the question: `shutdown` with these
     /// arguments.
     Ask(&'static str, &'static str),
@@ -221,6 +228,10 @@ struct Dock {
     menu_for: Option<String>,
     /// The windows listed in the open menu, in its order.
     menu_windows: Vec<HWND>,
+    /// The keyboard layouts listed in the open menu, and the window whose
+    /// language it changes.
+    menu_layouts: Vec<isize>,
+    typing: HWND,
     drag: Option<Drag>,
     /// A slider in the settings window is being moved.
     adjusting: bool,
@@ -343,6 +354,8 @@ pub fn run() -> Result<()> {
             menu_open: false,
             menu_for: None,
             menu_windows: Vec::new(),
+            menu_layouts: Vec::new(),
+            typing: HWND::default(),
             drag: None,
             adjusting: false,
             shell_changed,
@@ -579,6 +592,9 @@ impl Dock {
                 None => "Desktop",
             };
             tried(bar.app(name));
+        }
+        if !menu {
+            self.language();
         }
         if let Some(bar) = &mut self.bar {
             // Keep hearing about the notification area's icons, and drop
@@ -924,6 +940,11 @@ impl Dock {
                 return Some(Then::Ask("Are you sure you want to shut down your computer now?", "/s /t 0"));
             }
             CMD_HIDE => return Some(Then::Minimize(self.items.get(index?)?.windows.clone())),
+            CMD_KEYBOARD => return Some(Then::Open("ms-settings:regionlanguage".to_string())),
+            _ if (CMD_LANGUAGE..CMD_WINDOW).contains(&command) => {
+                let layout = *self.menu_layouts.get(command - CMD_LANGUAGE)?;
+                return Some(Then::Language(self.typing, layout));
+            }
             _ if command >= CMD_WINDOW => {
                 return self.menu_windows.get(command - CMD_WINDOW).map(|&window| Then::Forward(window));
             }
@@ -1011,6 +1032,35 @@ impl Dock {
         Some(menu)
     }
 
+    /// Shows in the menu bar which language the app in front types in.
+    unsafe fn language(&mut self) {
+        let window = language::typing();
+        if apps::ours(window) {
+            return;
+        }
+        if let Some(bar) = &mut self.bar {
+            tried(bar.language(&language::of(window).1));
+        }
+    }
+
+    /// The keyboard's languages, to pick one; the one in use is ticked.
+    unsafe fn language_menu(&mut self) -> HMENU {
+        let menu = CreatePopupMenu().unwrap_or_default();
+        self.typing = language::typing();
+        let (current, _) = language::of(self.typing);
+        let layouts = language::all();
+        for (index, (layout, name)) in layouts.iter().enumerate() {
+            let tick = if *layout == current { MF_CHECKED } else { MF_STRING };
+            let _ = AppendMenuW(menu, tick, CMD_LANGUAGE + index, &HSTRING::from(name.as_str()));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_KEYBOARD, &HSTRING::from("Keyboard Settings…"));
+        self.menu_layouts = layouts.into_iter().map(|(layout, _)| layout).collect();
+        self.menu_for = None;
+        self.menu_open = true;
+        menu
+    }
+
     /// Something happened on the menu bar.
     unsafe fn bar_event(&mut self, event: bar::Event) -> Option<Then> {
         match event {
@@ -1021,6 +1071,7 @@ impl Dock {
                 tray::stay_first();
             }
             bar::Event::Moved => self.fit_bar(),
+            bar::Event::Pointer => self.language(),
             bar::Event::Click(x, right) => {
                 return match self.bar.as_ref()?.spot(x)? {
                     Spot::Mark => Some(Then::Menu(self.system_menu(), true)),
@@ -1029,7 +1080,8 @@ impl Dock {
                     // Windows' quick settings and its notifications with
                     // the calendar.
                     Spot::Switches => Some(Then::WindowsKey(b'A')),
-                    Spot::Clock => Some(Then::WindowsKey(b'N')),
+                    Spot::Bell | Spot::Clock => Some(Then::WindowsKey(b'N')),
+                    Spot::Language => Some(Then::Menu(self.language_menu(), true)),
                 };
             }
         }
@@ -1387,6 +1439,11 @@ unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
         Then::StartMenu => apps::press_windows_key(None),
         Then::WindowsKey(key) => apps::press_windows_key(Some(key)),
         Then::Icon(key, right) => tray::click(key, right),
+        Then::Language(window, layout) => {
+            language::switch(window, layout);
+            // The bar shows it once the app has taken it up.
+            SetTimer(Some(hwnd), TIMER_LOOK, LANGUAGE_AFTER, None);
+        }
         Then::Lock => {
             let _ = LockWorkStation();
         }

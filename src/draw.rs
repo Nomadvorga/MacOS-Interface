@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_BITMAP_PROPERTIES1,
+    D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_BITMAP_PROPERTIES1,
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
@@ -297,6 +297,73 @@ impl Painter {
             Ok(())
         })?;
         Ok((brush, width, height))
+    }
+
+    /// A few letters in a rounded frame, as the Mac shows the keyboard's
+    /// language, and the frame's size.
+    pub unsafe fn framed(&self, text: &str, height: f32, shade: f32) -> Result<(CompositionSurfaceBrush, f32, f32)> {
+        let format = self.write.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            height * 0.66,
+            w!(""),
+        )?;
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let layout = self.write.CreateTextLayout(&text, &format, 400.0, height)?;
+        let mut written = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut written)?;
+        let stroke = (height / 14.0).max(1.0);
+        let width = (written.width + height * 0.56).ceil().max(height);
+        let brush = self.picture(width, height, |context| {
+            let ink = context.CreateSolidColorBrush(&colour(shade, shade, shade, 0.92), None)?;
+            let half = stroke / 2.0;
+            let frame = rounded(half, half, width - half, height - half, height * 0.26);
+            context.DrawRoundedRectangle(&frame, &ink, stroke, None);
+            context.DrawTextLayout(
+                Vector2 { X: ((width - written.width) / 2.0).round(), Y: ((height - written.height) / 2.0).floor() },
+                &layout,
+                &ink,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            Ok(())
+        })?;
+        Ok((brush, width, height))
+    }
+
+    /// A bell, the sign for notifications.
+    pub unsafe fn bell(&self, side: f32, shade: f32) -> Result<CompositionSurfaceBrush> {
+        self.picture(side, side, |context| {
+            let ink = context.CreateSolidColorBrush(&colour(shade, shade, shade, 0.92), None)?;
+            let stroke = (side * 0.09).max(1.0);
+            let middle = side / 2.0;
+            // The body: a dome on a short skirt, then the rim and clapper.
+            let (left, right) = (side * 0.22, side * 0.78);
+            let (top, bottom) = (side * 0.10, side * 0.72);
+            let dome = rounded(left, top, right, bottom + side * 0.3, (right - left) / 2.0);
+            context.PushAxisAlignedClip(
+                &D2D_RECT_F { left: 0.0, top: 0.0, right: side, bottom },
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+            context.DrawRoundedRectangle(&dome, &ink, stroke, None);
+            context.PopAxisAlignedClip();
+            context.DrawLine(
+                Vector2 { X: side * 0.10, Y: bottom },
+                Vector2 { X: side * 0.90, Y: bottom },
+                &ink,
+                stroke,
+                None,
+            );
+            let clapper = side * 0.10;
+            context.FillEllipse(
+                &D2D1_ELLIPSE { point: Vector2 { X: middle, Y: side * 0.88 }, radiusX: clapper, radiusY: clapper },
+                &ink,
+            );
+            Ok(())
+        })
     }
 
     /// A name on a small rounded plate, and the plate's size.

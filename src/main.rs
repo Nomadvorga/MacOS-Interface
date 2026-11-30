@@ -11,6 +11,8 @@ mod dock;
 mod draw;
 #[cfg(windows)]
 mod glass;
+#[cfg(windows)]
+mod language;
 mod layout;
 #[cfg(windows)]
 mod prefs;

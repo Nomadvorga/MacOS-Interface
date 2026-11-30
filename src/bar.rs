@@ -1,24 +1,27 @@
 //! The menu bar along the top of the screen, as on a Mac: the Windows mark,
 //! the name of the app in front, and on the right the notification area's
-//! icons, the Control Centre and the clock.
+//! icons, the keyboard's language, the Control Centre, a bell for the
+//! notifications and the clock.
 //!
 //! Like the dock it is a window of the compositor's pictures. It is painted
 //! when the app in front, the icons or the minute change, and not between.
 
 use std::cell::Cell;
+use std::ffi::c_void;
 use std::rc::Rc;
 
 use windows::core::{w, Interface, Result, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{ABN_FULLSCREENAPP, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassW, SetTimer,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassW, RemovePropW, SetPropW, SetTimer,
     SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_RBUTTONUP, WM_TIMECHANGE,
+    SW_SHOWNOACTIVATE, WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMECHANGE,
     WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -35,6 +38,10 @@ const CLASS: PCWSTR = w!("BeautifulTaskbarMenuBar");
 /// Windows' notices to the menu bar as a bar at the screen edge.
 const WM_BAR: u32 = WM_APP + 1;
 const TIMER_MINUTE: usize = 1;
+/// Left on the window for other programs: how far from the left the
+/// keyboard's language is shown, and its two letters as two numbers.
+const LANGUAGE_AT: PCWSTR = w!("BeautifulTaskbar.LanguageAt");
+const LANGUAGE_IS: PCWSTR = w!("BeautifulTaskbar.Language");
 
 // Sizes at 100% display scale.
 const HEIGHT: f32 = 30.0;
@@ -44,6 +51,9 @@ const MARK: f32 = 14.0;
 const TEXT: f32 = 13.0;
 const ICON: f32 = 16.0;
 const SWITCHES: f32 = 15.0;
+const LANGUAGE: f32 = 16.0;
+/// Sent when the pointer leaves the window, once asked for.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// How tinted the bar is for a setting of the glass: never so clear that
 /// its words are lost against a wallpaper of their own colour.
@@ -57,7 +67,9 @@ pub enum Spot {
     Mark,
     App,
     Icon(u64),
+    Language,
     Switches,
+    Bell,
     Clock,
 }
 
@@ -67,6 +79,8 @@ pub enum Event {
     Click(f32, bool),
     /// The minute changed, or the clock was set.
     Minute,
+    /// The pointer came onto the bar.
+    Pointer,
     /// Another bar at the screen edge came or went.
     Moved,
 }
@@ -80,12 +94,16 @@ pub struct Bar {
     glass: Glass,
     mark: SpriteVisual,
     app: SpriteVisual,
+    language: SpriteVisual,
     switches: SpriteVisual,
+    bell: SpriteVisual,
     clock: SpriteVisual,
     icons: Vec<(u64, SpriteVisual)>,
     /// What can be clicked: from where to where.
     spots: Vec<(Spot, f32, f32)>,
     name: String,
+    /// The keyboard's language, as shown.
+    letters: String,
     dark: bool,
     scale: f32,
     width: f32,
@@ -95,6 +113,8 @@ pub struct Bar {
 
 thread_local! {
     static TELL: Cell<Option<fn(Event)>> = const { Cell::new(None) };
+    /// The pointer is on the bar.
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn flat(x: f32, y: f32) -> Vector2 {
@@ -154,6 +174,7 @@ impl Bar {
             Ok(sprite)
         };
         let (mark, app, switches, clock) = (sprite()?, sprite()?, sprite()?, sprite()?);
+        let (language, bell) = (sprite()?, sprite()?);
         target.SetRoot(&root)?;
         taskbar::join(hwnd, WM_BAR);
 
@@ -166,11 +187,14 @@ impl Bar {
             glass,
             mark,
             app,
+            language,
             switches,
+            bell,
             clock,
             icons: Vec::new(),
             spots: Vec::new(),
             name: String::new(),
+            letters: String::new(),
             dark: false,
             scale: 1.0,
             width: 0.0,
@@ -237,6 +261,11 @@ impl Bar {
         let switches = (SWITCHES * self.scale).round();
         self.switches.SetBrush(&self.painter.switches(switches, self.shade())?)?;
         self.switches.SetSize(flat(switches, switches))?;
+        self.bell.SetBrush(&self.painter.bell(switches, self.shade())?)?;
+        self.bell.SetSize(flat(switches, switches))?;
+        let letters = std::mem::take(&mut self.letters);
+        self.frame(&letters)?;
+        self.letters = letters;
         let name = std::mem::take(&mut self.name);
         self.words(false, &name)?;
         self.name = name;
@@ -260,6 +289,27 @@ impl Bar {
         }
         self.name = name.to_string();
         self.words(false, name)?;
+        self.arrange()
+    }
+
+    unsafe fn frame(&self, letters: &str) -> Result<()> {
+        if letters.is_empty() {
+            return self.language.SetSize(flat(0.0, 0.0));
+        }
+        let (picture, width, height) = self.painter.framed(letters, (LANGUAGE * self.scale).round(), self.shade())?;
+        self.language.SetBrush(&picture)?;
+        self.language.SetSize(flat(width, height))
+    }
+
+    /// Shows which language the keyboard types in.
+    pub unsafe fn language(&mut self, letters: &str) -> Result<()> {
+        if letters == self.letters {
+            return Ok(());
+        }
+        self.letters = letters.to_string();
+        let packed = letters.encode_utf16().take(2).fold(0, |packed, unit| packed << 16 | unit as isize);
+        self.tell_others(LANGUAGE_IS, packed);
+        self.frame(letters)?;
         self.arrange()
     }
 
@@ -317,16 +367,35 @@ impl Bar {
         }
 
         let mut right = self.width - edge;
-        let fixed = [(Spot::Clock, &self.clock), (Spot::Switches, &self.switches)];
+        let fixed = [
+            (Spot::Clock, &self.clock),
+            (Spot::Bell, &self.bell),
+            (Spot::Switches, &self.switches),
+            (Spot::Language, &self.language),
+        ];
         let icons = self.icons.iter().rev().map(|(key, sprite)| (Spot::Icon(*key), sprite));
         for (spot, sprite) in fixed.into_iter().chain(icons) {
             let wide = sprite.Size()?.X;
+            if wide == 0.0 {
+                continue;
+            }
             right -= wide;
             put(sprite, right)?;
             self.spots.push((spot, right - half, right + wide + half));
+            if spot == Spot::Language {
+                self.tell_others(LANGUAGE_AT, (right + wide / 2.0) as isize);
+            }
             right -= gap;
         }
         Ok(())
+    }
+
+    /// Leaves a number on the window for other programs to read, such as
+    /// screen readers' scripts and this program's own tests.
+    fn tell_others(&self, name: PCWSTR, value: isize) {
+        unsafe {
+            let _ = SetPropW(self.hwnd, name, Some(HANDLE(value as *mut c_void)));
+        }
     }
 
     /// What is at this many pixels from the left.
@@ -336,6 +405,9 @@ impl Bar {
 
     pub unsafe fn close(self) {
         taskbar::leave(self.hwnd);
+        for name in [LANGUAGE_AT, LANGUAGE_IS] {
+            let _ = RemovePropW(self.hwnd, name);
+        }
         let _ = DestroyWindow(self.hwnd);
     }
 }
@@ -352,6 +424,23 @@ unsafe extern "system" fn window_proc(
             Event::Click((lparam.0 & 0xffff) as i16 as f32, message == WM_RBUTTONUP)
         }
         WM_TIMER | WM_TIMECHANGE => Event::Minute,
+        WM_MOUSEMOVE => {
+            if INSIDE.replace(true) {
+                return LRESULT(0);
+            }
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut track);
+            Event::Pointer
+        }
+        WM_MOUSELEAVE => {
+            INSIDE.set(false);
+            return LRESULT(0);
+        }
         WM_BAR => match wparam.0 as u32 {
             // A game or film has taken the whole screen: step aside.
             ABN_FULLSCREENAPP => {
