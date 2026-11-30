@@ -37,7 +37,7 @@ use windows::Win32::UI::Shell::{
     SHEmptyRecycleBinW, ShellExecuteW, ShellLink, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetWindow, GetWindowLongW, GetWindowTextLengthW,
+    EnumChildWindows, EnumWindows, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
     ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, SC_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WM_CLOSE,
     WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -331,6 +331,13 @@ pub unsafe fn open(own: HWND, known: &mut Known) -> Vec<Open> {
     }
     known.retain(|process, _| seen.contains(process));
     apps
+}
+
+/// What a window's title bar says.
+pub unsafe fn title(hwnd: HWND) -> String {
+    let mut title = [0u16; 200];
+    let length = GetWindowTextW(hwnd, &mut title).max(0) as usize;
+    String::from_utf16_lossy(&title[..length])
 }
 
 pub unsafe fn start(id: &str) {

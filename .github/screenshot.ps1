@@ -99,6 +99,8 @@ $behind.BackgroundImage = $picture
 $behind.Show()
 $notepad = Start-Process notepad -PassThru
 Wait 2
+$second = Start-Process notepad -PassThru
+Wait 2
 Point 5 5
 
 # 1. As it comes: the dock in place of the Windows taskbar.
@@ -126,13 +128,15 @@ Click 2 4
 Wait 1
 Desktop 'after a second click'
 
-# Right button: the menu. Escape closes it.
-Point ($middle - 64) $row
+# Right button: the menu, which lists both Notepad windows. The second one
+# is picked with the keyboard.
 Click 8 16
 Wait 1
-Shot '06-menu'
-[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Shot '06-menu-with-two-windows'
+[System.Windows.Forms.SendKeys]::SendWait('{DOWN}{DOWN}{ENTER}')
 Wait 1
+Desktop 'after picking the second window from the menu'
+Point ($middle - 64) $row
 
 # A click on an app that is not open starts it; its icon jumps meanwhile.
 Click 2 4
@@ -144,6 +148,18 @@ Shot '08-edge-open'
 Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Wait 3
 Shot '09-edge-closed'
+
+# Dragging Notepad's icon to the front of the row moves it there and keeps
+# it in the dock.
+Point $middle $row
+[Native.Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+Point ($middle - 20) $row
+Point ($middle - 64) $row
+Point ($middle - 122) $row
+[Native.Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+Wait 1
+Point 5 5
+Shot '09b-notepad-moved-to-the-front'
 
 $script:dock.Refresh()
 Write-Output ('so far: {0:N1} MB of memory, {1:N0} ms of processor time' -f ($script:dock.WorkingSet64 / 1MB), $script:dock.TotalProcessorTime.TotalMilliseconds)
@@ -192,5 +208,5 @@ Shot '15-hidden-again'
 Stop-Dock 'third run'
 Desktop 'at the end'
 
-if (-not $notepad.HasExited) { $notepad.Kill() }
+foreach ($pad in $notepad, $second) { if (-not $pad.HasExited) { $pad.Kill() } }
 if ($script:failed) { exit 1 }

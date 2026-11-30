@@ -66,6 +66,9 @@ const GAP: f32 = 0.12;
 const PADDING: f32 = 0.15;
 const ROUNDING: f32 = 0.40;
 const JUMP: f32 = 0.55;
+/// How far the icons stand above the middle of the glass, which leaves room
+/// under them for the dots of open apps.
+const RAISE: f32 = 0.04;
 /// How many icons to each side of the pointer swell.
 const REACH: f32 = 3.0;
 
@@ -124,9 +127,13 @@ fn lay_out(width: f32, icon: f32, style: Style, kinds: &[Kind]) -> Plan {
     // Room above the resting icons for the largest icon or the highest jump,
     // and for the label above that.
     let above = (icon * (magnify - 1.0)).max(jump).ceil();
-    let height = (HEADROOM * scale).round() + label_height + label_gap + above + pill_height + lift;
-    let icon_top = height - lift - padding - icon;
+    let raise = (icon * RAISE).round();
+    let height =
+        (HEADROOM * scale).round() + label_height + label_gap + above + raise + pill_height + lift;
+    let icon_top = height - lift - padding - raise - icon;
     let dot = (DOT * scale).round();
+    // A little above the middle of the space under the icon.
+    let under = ((padding + raise - dot) / 2.0).round() - line;
 
     Plan {
         width,
@@ -142,7 +149,7 @@ fn lay_out(width: f32, icon: f32, style: Style, kinds: &[Kind]) -> Plan {
         reach,
         push,
         dot,
-        dot_top: icon_top + icon + ((padding - dot) / 2.0).round(),
+        dot_top: icon_top + icon + under.max(0.0),
         label_bottom: icon_top - (icon * (magnify - 1.0)).ceil() - label_gap,
         label_height,
         jump,
@@ -228,7 +235,12 @@ mod tests {
         assert_eq!(plan.slots[3].left, plan.slots[2].left + 13.0);
         let last = plan.slots[3];
         assert_eq!(last.left + last.width + 8.0, plan.pill.left + plan.pill.width);
-        assert_eq!(plan.icon_top + 52.0 + 8.0, plan.pill_top + plan.pill_height);
+        // Icons stand 2 pixels above the middle, and the dot sits in the
+        // space under them, nearer the icon than the edge of the glass.
+        assert_eq!(plan.icon_top + 52.0 + 10.0, plan.pill_top + plan.pill_height);
+        assert_eq!(plan.icon_top - plan.pill_top, 6.0);
+        assert_eq!(plan.dot_top, plan.icon_top + 52.0 + 2.0);
+        assert_eq!(plan.dot_top + plan.dot + 4.0, plan.pill_top + plan.pill_height);
     }
 
     #[test]

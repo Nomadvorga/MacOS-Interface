@@ -28,7 +28,9 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, ABN_FULLSCREENAPP, ABN_POSCHANGED, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
     NIM_DELETE, NOTIFYICONDATAW,
@@ -93,9 +95,19 @@ const CMD_HIDING: usize = 10;
 const CMD_REPLACE: usize = 11;
 const CMD_AUTOSTART: usize = 12;
 const CMD_QUIT: usize = 13;
+const CMD_TASKS: usize = 14;
 const CMD_SIZE: usize = 100;
 const CMD_MAGNIFY: usize = 200;
 const CMD_GLASS: usize = 300;
+/// The first of an app's windows in its menu.
+const CMD_WINDOW: usize = 400;
+/// How far the pointer travels with the button down before an icon is
+/// being moved instead of clicked, at 100% display scale.
+const DRAG_FROM: f32 = 6.0;
+/// The longest window title a menu shows in full.
+const LONGEST_TITLE: usize = 60;
+/// The mouse message's flag for the left button being down.
+const LEFT_BUTTON: usize = 1;
 
 const START_KEY: &str = "start";
 const DIVIDER_KEY: &str = "divider";
@@ -119,6 +131,15 @@ struct Item {
     pinned: bool,
     /// Front-most first.
     windows: Vec<HWND>,
+}
+
+/// An icon the user is moving along the row.
+struct Drag {
+    key: String,
+    /// Where the button went down.
+    from: f32,
+    /// The pointer went far enough for this to be a move, not a click.
+    moved: bool,
 }
 
 /// Things to do once the dock's state is no longer borrowed, because they
@@ -164,6 +185,9 @@ struct Dock {
     menu_open: bool,
     /// The item the open menu is about.
     menu_for: Option<String>,
+    /// The windows listed in the open menu, in its order.
+    menu_windows: Vec<HWND>,
+    drag: Option<Drag>,
     shell_changed: u32,
     shell_restarted: u32,
 }
@@ -271,6 +295,8 @@ pub fn run() -> Result<()> {
             tucked: false,
             menu_open: false,
             menu_for: None,
+            menu_windows: Vec::new(),
+            drag: None,
             shell_changed,
             shell_restarted,
         };
@@ -588,7 +614,7 @@ impl Dock {
         SetWindowRgn(self.hwnd, region, true);
     }
 
-    unsafe fn pointer(&mut self, x: f32, y: f32) {
+    unsafe fn pointer(&mut self, x: f32, y: f32, held: bool) {
         if self.tucked {
             self.tucked = false;
             tried(self.scene.tuck(false));
@@ -622,6 +648,48 @@ impl Dock {
             self.hovered = hovered;
             tried(self.scene.name(hovered));
         }
+
+        if !held {
+            self.drag = None;
+        }
+        let Some(drag) = &mut self.drag else { return };
+        if !drag.moved && (x - drag.from).abs() > DRAG_FROM * self.scale {
+            drag.moved = true;
+        }
+        if !drag.moved {
+            return;
+        }
+        // The icon takes the place of whichever app the pointer is on, and
+        // the others make room.
+        let key = drag.key.clone();
+        tried(self.scene.name(None));
+        let over = hovered.and_then(|index| self.items.get(index).map(|item| (index, item)));
+        if let Some((index, item)) = over {
+            if item.what == What::App && item.key != key {
+                self.move_app(&key, index);
+            }
+        }
+    }
+
+    /// Moves an app to where the item at `index` is. Wherever it lands, it
+    /// is kept in the dock from then on.
+    unsafe fn move_app(&mut self, key: &str, index: usize) {
+        let apps: Vec<usize> =
+            (0..self.items.len()).filter(|&at| self.items[at].what == What::App).collect();
+        let (Some(to), Some(moved)) = (
+            apps.iter().position(|&at| at == index),
+            self.items.iter().find(|item| item.key == key),
+        ) else {
+            return;
+        };
+        let pin = match self.pins.iter().position(|(id, _)| id == &moved.id) {
+            Some(at) => self.pins.remove(at),
+            None => (moved.id.clone(), Some(moved.key.clone())),
+        };
+        // Apps that are only open stand after the kept ones.
+        self.pins.insert(to.min(self.pins.len()), pin);
+        self.save_pins();
+        self.look(true);
     }
 
     unsafe fn leave(&mut self) {
@@ -696,6 +764,19 @@ impl Dock {
                 let item = item.unwrap();
                 add(menu, MF_GRAYED, 0, &item.name);
                 line(menu);
+                // Its windows, to pick one; the one in front is ticked.
+                let front = GetForegroundWindow();
+                self.menu_windows = item.windows.clone();
+                for (index, &window) in item.windows.iter().enumerate() {
+                    let mut title = apps::title(window);
+                    if title.chars().count() > LONGEST_TITLE {
+                        title = title.chars().take(LONGEST_TITLE).collect::<String>() + "…";
+                    }
+                    add(menu, tick(window == front), CMD_WINDOW + index, &title);
+                }
+                if !item.windows.is_empty() {
+                    line(menu);
+                }
                 add(menu, MF_STRING, CMD_OPEN, if item.windows.is_empty() { "Open" } else { "New Window" });
                 add(menu, tick(item.pinned), CMD_KEEP, "Keep in Dock");
                 match item.windows.len() {
@@ -726,6 +807,7 @@ impl Dock {
         add(menu, tick(self.settings.replace), CMD_REPLACE, "Hide the Windows Taskbar");
         add(menu, tick(settings::autostart()), CMD_AUTOSTART, "Start with Windows");
         line(menu);
+        add(menu, MF_STRING, CMD_TASKS, "Task Manager");
         add(menu, MF_STRING, CMD_QUIT, "Quit Beautiful Taskbar");
         menu
     }
@@ -775,6 +857,10 @@ impl Dock {
             }
             CMD_AUTOSTART => settings::set_autostart(!settings::autostart()),
             CMD_QUIT => return Some(Then::Quit),
+            CMD_TASKS => return Some(Then::Open("taskmgr.exe".to_string())),
+            _ if command >= CMD_WINDOW => {
+                return self.menu_windows.get(command - CMD_WINDOW).map(|&window| Then::Forward(window));
+            }
             _ => {
                 if (CMD_SIZE..CMD_SIZE + SIZES.len()).contains(&command) {
                     self.settings.size = command - CMD_SIZE;
@@ -802,20 +888,34 @@ impl Dock {
         let x = (lparam.0 & 0xffff) as i16 as f32;
         let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
         match message {
-            WM_MOUSEMOVE => self.pointer(x, y),
+            WM_MOUSEMOVE => self.pointer(x, y, wparam.0 & LEFT_BUTTON != 0),
             WM_MOUSELEAVE => {
                 if self.inside {
                     self.leave();
                 }
             }
             WM_LBUTTONDOWN => {
-                self.pointer(x, y);
+                self.pointer(x, y, true);
                 self.pressed = self.hovered;
                 if let Some(pressed) = self.pressed {
                     tried(self.scene.press(pressed, true));
+                    let item = &self.items[pressed];
+                    if item.what == What::App {
+                        self.drag = Some(Drag { key: item.key.clone(), from: x, moved: false });
+                        // Keeps the mouse with the dock while the button
+                        // is down, even off its edge.
+                        SetCapture(self.hwnd);
+                    }
                 }
             }
             WM_LBUTTONUP => {
+                let _ = ReleaseCapture();
+                if self.drag.take().is_some_and(|drag| drag.moved) {
+                    if let Some(pressed) = self.pressed.take() {
+                        tried(self.scene.press(pressed, false));
+                    }
+                    return None;
+                }
                 if let Some(pressed) = self.pressed.take() {
                     tried(self.scene.press(pressed, false));
                     if self.hovered == Some(pressed) {
@@ -824,7 +924,7 @@ impl Dock {
                 }
             }
             WM_RBUTTONUP => {
-                self.pointer(x, y);
+                self.pointer(x, y, false);
                 return Some(Then::Menu(self.menu(self.hovered)));
             }
             WM_TRAY => {
