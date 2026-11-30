@@ -31,7 +31,7 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetDoubleClickTime, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, ABN_FULLSCREENAPP, ABN_POSCHANGED, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
@@ -190,8 +190,9 @@ enum Then {
     StartMenu,
     /// The Windows key together with this one.
     WindowsKey(u8),
-    /// A click on a notification-area icon; `true` for the right button.
-    Icon(u64, bool),
+    /// A click on a notification-area icon; `true` for the right button,
+    /// and `true` for the second click of a double click.
+    Icon(u64, bool, bool),
     /// This window is to type in this keyboard layout.
     Language(HWND, isize),
     /// After the user says yes to the question: `shutdown` with these
@@ -225,6 +226,8 @@ struct Dock {
     top: i32,
     /// Until then, a call for notification-area icons is the dock's own.
     own_call: Instant,
+    /// The notification-area icon last clicked, and when.
+    clicked: Option<(u64, Instant)>,
     plan: Plan,
     items: Vec<Item>,
     /// Kept apps: what starts each and what its windows are recognised by.
@@ -363,6 +366,7 @@ pub fn run() -> Result<()> {
             seen: Vec::new(),
             top: 0,
             own_call: Instant::now(),
+            clicked: None,
             plan: layout::plan(0.0, Style { icon: 52.0, magnify: 1.0, scale: 1.0 }, &[]),
             items: Vec::new(),
             pins: Vec::new(),
@@ -648,9 +652,12 @@ impl Dock {
         if let Some(bar) = &mut self.bar {
             // Keep hearing about the notification area's icons, and drop
             // those of programs that have gone.
-            tray::stay_first();
+            let behind = tray::stay_first();
             if tray::tidy() {
                 tried(bar.icons(&tray::shown()));
+            }
+            if behind {
+                self.catch_up();
             }
         }
 
@@ -1225,6 +1232,18 @@ impl Dock {
         menu
     }
 
+    /// Asks programs for their notification-area icons again, some of
+    /// which may have gone unnoticed.
+    unsafe fn catch_up(&mut self) {
+        let before = self.own_call;
+        // The dock hears the question too, and must not take it for the
+        // taskbar having started anew.
+        self.own_call = Instant::now() + OWN_CALL;
+        if !tray::catch_up() {
+            self.own_call = before;
+        }
+    }
+
     /// Something happened on the menu bar.
     unsafe fn bar_event(&mut self, event: bar::Event) -> Option<Then> {
         match event {
@@ -1232,7 +1251,9 @@ impl Dock {
                 if let Some(bar) = &mut self.bar {
                     tried(bar.tick());
                 }
-                tray::stay_first();
+                if tray::stay_first() {
+                    self.catch_up();
+                }
             }
             bar::Event::Moved => self.fit_bar(),
             bar::Event::Pointer => self.language(),
@@ -1240,7 +1261,16 @@ impl Dock {
                 return match self.bar.as_ref()?.spot(x)? {
                     Spot::Mark => Some(Then::Menu(self.system_menu(), true)),
                     Spot::App => Some(Then::Menu(self.front_menu()?, true)),
-                    Spot::Icon(key) => Some(Then::Icon(key, right)),
+                    Spot::Icon(key) => {
+                        // Two clicks in quick succession are a double click.
+                        let quick = Duration::from_millis(GetDoubleClickTime() as u64);
+                        let second = !right
+                            && self.clicked.take().is_some_and(|(icon, when)| icon == key && when.elapsed() <= quick);
+                        if !right && !second {
+                            self.clicked = Some((key, Instant::now()));
+                        }
+                        Some(Then::Icon(key, right, second))
+                    }
                     // Windows' quick settings and its notifications with
                     // the calendar.
                     Spot::Switches => Some(Then::WindowsKey(b'A')),
@@ -1642,7 +1672,7 @@ unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
         Then::Close(windows) => windows.into_iter().for_each(|window| apps::close(window)),
         Then::StartMenu => apps::press_windows_key(None),
         Then::WindowsKey(key) => apps::press_windows_key(Some(key)),
-        Then::Icon(key, right) => tray::click(key, right),
+        Then::Icon(key, right, second) => tray::click(key, right, second),
         Then::Language(window, layout) => {
             language::switch(window, layout);
             // The bar shows it once the app has taken it up.

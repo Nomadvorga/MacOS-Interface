@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, Result, GUID, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -19,13 +20,14 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DrawIconEx,
     FindWindowExW, GetCursorPos, GetIconInfo, GetWindowThreadProcessId, IsWindow, PostMessageW,
     RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW, SendNotifyMessageW,
-    SetWindowPos, DI_MASK, DI_NORMAL, HICON, HWND_BROADCAST, HWND_TOPMOST, ICONINFO,
+    SetWindowPos, DI_MASK, DI_NORMAL, EVENT_OBJECT_REORDER, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, HICON, HWND_BROADCAST, HWND_TOPMOST, ICONINFO,
     SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_COPYDATA, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW,
+    WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSW,
     WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -54,6 +56,9 @@ const SELECTED: u32 = WM_USER;
 /// Where the numbers of messages that programs agree on by name begin;
 /// those are broadcast.
 const BROADCASTS: u32 = 0xC000;
+
+/// The least time between two questions to every program for its icons.
+const ASK_AGAIN: Duration = Duration::from_secs(30);
 
 /// How long the real taskbar gets to answer a message passed on to it.
 const PATIENCE: u32 = 2000;
@@ -103,6 +108,10 @@ struct Tray {
     next_key: u64,
     /// Who to tell, and with which message, that the icons changed.
     tell: (HWND, u32),
+    /// Says when windows change places front to back.
+    watch: isize,
+    /// When programs were last asked for their icons.
+    asked: Instant,
 }
 
 thread_local! {
@@ -180,19 +189,73 @@ pub unsafe fn start(tell: HWND, message: u32) -> Result<()> {
         Some(instance.into()),
         None,
     );
-    TRAY.set(Some(Tray { hwnd, icons: Vec::new(), next_key: 1, tell: (tell, message) }));
+    // The taskbar moves itself in front of every window now and then, and
+    // an icon handed over while it is in front would be missed: so the
+    // stand-in goes back in front the moment windows change places. What
+    // this program does to that order itself is not reported back to it.
+    let watch = SetWinEventHook(
+        EVENT_OBJECT_REORDER,
+        EVENT_OBJECT_REORDER,
+        None,
+        Some(reordered),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+    );
+    TRAY.set(Some(Tray {
+        hwnd,
+        icons: Vec::new(),
+        next_key: 1,
+        tell: (tell, message),
+        watch: watch.0 as isize,
+        asked: Instant::now(),
+    }));
     stay_first();
+    ask();
+    Ok(())
+}
 
-    // Programs put their icons back when told that the taskbar is new,
-    // which is how the ones already there are learnt.
+/// Programs put their icons back when told that the taskbar is new, which
+/// is how the ones already there are learnt.
+unsafe fn ask() {
     let restarted = RegisterWindowMessageW(w!("TaskbarCreated"));
     let _ = SendNotifyMessageW(HWND_BROADCAST, restarted, WPARAM(0), LPARAM(0));
-    Ok(())
+}
+
+/// Asks programs for their icons again, the stand-in having been behind
+/// the taskbar for a while and perhaps having missed some. Whoever calls
+/// this will hear the question too, as every window does. Not more often
+/// than once in `ASK_AGAIN`. Returns whether it asked.
+pub unsafe fn catch_up() -> bool {
+    let due = TRAY.with(|tray| {
+        let mut tray = tray.try_borrow_mut().ok()?;
+        let tray = tray.as_mut()?;
+        (tray.asked.elapsed() >= ASK_AGAIN).then(|| tray.asked = Instant::now())
+    });
+    if due.is_some() {
+        ask();
+    }
+    due.is_some()
+}
+
+unsafe extern "system" fn reordered(
+    _watch: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    stay_first();
 }
 
 pub unsafe fn stop() {
     let tray = TRAY.with(|tray| tray.try_borrow_mut().ok().and_then(|mut tray| tray.take()));
     if let Some(tray) = tray {
+        if tray.watch != 0 {
+            let _ = UnhookWinEvent(HWINEVENTHOOK(tray.watch as *mut _));
+        }
         let _ = DestroyWindow(tray.hwnd);
     }
 }
@@ -215,14 +278,16 @@ pub unsafe fn place(at: RECT) {
 }
 
 /// Puts the stand-in back in front of the real taskbar, which moves itself
-/// forward now and then. Messages reach whichever is in front.
-pub unsafe fn stay_first() {
-    let hwnd = TRAY.with_borrow(|tray| tray.as_ref().map(|tray| tray.hwnd));
-    if let Some(hwnd) = hwnd {
-        if FindWindowExW(None, None, TASKBAR, None).ok() != Some(hwnd) {
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
+/// forward now and then. Messages reach whichever is in front. Returns
+/// whether it had fallen behind.
+pub unsafe fn stay_first() -> bool {
+    let hwnd = TRAY.with(|tray| tray.try_borrow().ok().and_then(|tray| tray.as_ref().map(|tray| tray.hwnd)));
+    let Some(hwnd) = hwnd else { return false };
+    let behind = FindWindowExW(None, None, TASKBAR, None).ok() != Some(hwnd);
+    if behind {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
+    behind
 }
 
 /// Runs `call` with the real taskbar as the first window of its name, for
@@ -260,8 +325,9 @@ pub fn shown() -> Vec<Shown> {
 }
 
 /// Tells an icon's program that the icon was clicked, the way the taskbar
-/// would.
-pub unsafe fn click(key: u64, right: bool) {
+/// would. `second` says that this click came right after another one on
+/// the same icon, which many programs open their window on.
+pub unsafe fn click(key: u64, right: bool, second: bool) {
     let found = TRAY.with_borrow(|tray| {
         let icon = tray.as_ref()?.icons.iter().find(|icon| icon.key == key)?;
         Some((icon.window, icon.id, icon.callback, icon.version))
@@ -281,13 +347,15 @@ pub unsafe fn click(key: u64, right: bool) {
         };
         let _ = SendNotifyMessageW(window, callback, WPARAM(wide), LPARAM(long));
     };
-    let (down, up, after) = match right {
-        true => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU),
-        false => (WM_LBUTTONDOWN, WM_LBUTTONUP, SELECTED),
+    let (down, up, after) = match (right, second) {
+        (true, _) => (WM_RBUTTONDOWN, WM_RBUTTONUP, Some(WM_CONTEXTMENU)),
+        // The second click of two in quick succession.
+        (false, true) => (WM_LBUTTONDBLCLK, WM_LBUTTONUP, None),
+        (false, false) => (WM_LBUTTONDOWN, WM_LBUTTONUP, Some(SELECTED)),
     };
     send(down);
     send(up);
-    if version >= NEWER_MESSAGES {
+    if let Some(after) = after.filter(|_| version >= NEWER_MESSAGES) {
         send(after);
     }
 }
@@ -355,6 +423,14 @@ unsafe fn picture(icon: HICON) -> Option<Pixels> {
 }
 
 impl Tray {
+    /// Makes room for an icon nothing is known about yet. Returns where.
+    fn add(&mut self, window: HWND, id: u32, guid: Option<GUID>) -> usize {
+        let key = self.next_key;
+        self.next_key += 1;
+        self.icons.push(Icon { key, window, id, guid, callback: 0, version: 0, hidden: false, picture: None });
+        self.icons.len() - 1
+    }
+
     /// Notes what a program told the taskbar about an icon. Returns whether
     /// what is shown changed.
     unsafe fn note(&mut self, told: &Described, length: usize) -> bool {
@@ -376,9 +452,13 @@ impl Tray {
                 None => false,
             },
             SET_VERSION => {
-                if let (Some(found), true) = (found, has(std::mem::offset_of!(Described, version) + 4)) {
-                    self.icons[found].version = told.version;
+                if !has(std::mem::offset_of!(Described, version) + 4) || process_of(window) == GetCurrentProcessId() {
+                    return false;
                 }
+                // Some programs say this before the icon itself is known
+                // here; it is kept for when the icon's picture arrives.
+                let found = found.unwrap_or_else(|| self.add(window, told.id, guid));
+                self.icons[found].version = told.version;
                 false
             }
             // A change to an icon that is not known is how icons from
@@ -388,23 +468,16 @@ impl Tray {
                 if process_of(window) == GetCurrentProcessId() {
                     return false;
                 }
-                let found = found.unwrap_or_else(|| {
-                    let key = self.next_key;
-                    self.next_key += 1;
-                    self.icons.push(Icon {
-                        key,
-                        window,
-                        id: told.id,
-                        guid,
-                        callback: 0,
-                        version: 0,
-                        hidden: false,
-                        picture: None,
-                    });
-                    self.icons.len() - 1
-                });
+                let found = found.unwrap_or_else(|| self.add(window, told.id, guid));
                 let icon = &mut self.icons[found];
                 icon.window = window;
+                // An icon that was there before the dock is first heard of
+                // when its program changes it, long after the program said
+                // which form of messages it wants. Programs fill the
+                // description in once and reuse it, so it still says.
+                if icon.version == 0 && has(std::mem::offset_of!(Described, version) + 4) && told.version == NEWER_MESSAGES {
+                    icon.version = NEWER_MESSAGES;
+                }
                 if told.flags & HAS_MESSAGE != 0 {
                     icon.callback = told.callback;
                 }
