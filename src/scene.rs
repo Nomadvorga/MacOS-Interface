@@ -9,6 +9,7 @@
 
 use windows::core::{h, Interface, Result, HSTRING};
 use windows::Foundation::TimeSpan;
+use windows::Win32::Foundation::HWND;
 use windows::UI::Color;
 use windows::UI::Composition::{
     AnimationIterationBehavior, CompositionEasingFunction, CompositionPropertySet,
@@ -200,6 +201,14 @@ impl Scene {
         fade.InsertKeyFrameWithEasingFunction(1.0, opacity, &self.ease)?;
         fade.SetDuration(span(length))?;
         visual.StartAnimation(h!("Opacity"), &fade)
+    }
+
+    /// Replaces the painter after the graphics card lost what it painted;
+    /// the next `show` paints everything anew.
+    pub unsafe fn repaint(&mut self, hwnd: HWND, lost: u32) -> Result<()> {
+        self.plan = None;
+        self.painter = Painter::new(&self.compositor, self.painter.software)?;
+        self.painter.tell_when_lost(hwnd, lost)
     }
 
     /// Changes the look; the next `show` builds everything anew.

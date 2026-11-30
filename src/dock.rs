@@ -60,6 +60,8 @@ const ERROR_FILE: &str = "beautiful-taskbar-error.txt";
 const WM_TRAY: u32 = WM_APP + 1;
 /// Windows' notices to the dock as a bar at the screen edge.
 const WM_BAR: u32 = WM_APP + 2;
+/// The graphics card lost the dock's pictures.
+const WM_REPAINT: u32 = WM_APP + 3;
 const TRAY_ID: u32 = 1;
 /// Sent when the pointer leaves the window, once asked for.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -232,6 +234,9 @@ pub fn run() -> Result<()> {
             .CreateDesktopWindowTarget(hwnd, false)?;
         let software = arguments.iter().any(|argument| argument == "--software");
         let painter = Painter::new(&compositor, software)?;
+        if let Err(error) = painter.tell_when_lost(hwnd, WM_REPAINT) {
+            note(&format!("{error:?}"));
+        }
 
         let settings = Settings::load();
         let dark = !settings::light_theme();
@@ -878,6 +883,10 @@ impl Dock {
                     self.stand();
                 }
             }
+            WM_REPAINT => {
+                tried(self.scene.repaint(self.hwnd, WM_REPAINT));
+                self.arrange(false);
+            }
             WM_ENDSESSION => {
                 if wparam.0 != 0 && self.settings.replace {
                     taskbar::show();
@@ -990,7 +999,7 @@ unsafe extern "system" fn window_proc(
             return LRESULT(0);
         }
         WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_TRAY
-        | WM_BAR | WM_TIMER | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE
+        | WM_BAR | WM_REPAINT | WM_TIMER | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE
         | WM_ENDSESSION => {}
         _ if message != 0 && (message == SHELL_CHANGED.get() || message == SHELL_RESTARTED.get()) => {}
         _ => return DefWindowProcW(hwnd, message, wparam, lparam),

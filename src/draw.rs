@@ -3,12 +3,13 @@
 //! belongs to the compositor; nothing here runs while the dock is on screen.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::core::{w, Interface, Result};
 use windows::Foundation::Size;
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::UI::Composition::{CompositionGraphicsDevice, CompositionSurfaceBrush, Compositor};
-use windows::Win32::Foundation::{HMODULE, POINT};
+use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
     D2D_SIZE_U,
@@ -23,7 +24,8 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11Device4, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
@@ -32,9 +34,13 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::System::Threading::{
+    CreateEventW, RegisterWaitForSingleObject, INFINITE, WT_EXECUTEONLYONCE,
+};
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositorInterop,
 };
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows_numerics::{Matrix3x2, Vector2};
 
 /// A picture in memory: rows of blue, green, red, alpha bytes, with the
@@ -49,6 +55,15 @@ pub struct Painter {
     compositor: Compositor,
     graphics: CompositionGraphicsDevice,
     write: IDWriteFactory,
+    device: ID3D11Device,
+    pub software: bool,
+}
+
+/// The message that says the pictures are gone.
+static LOST: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "system" fn lost(window: *mut c_void, _timed_out: bool) {
+    let _ = PostMessageW(Some(HWND(window)), LOST.load(Ordering::Relaxed), WPARAM(0), LPARAM(0));
 }
 
 fn colour(red: f32, green: f32, blue: f32, alpha: f32) -> D2D1_COLOR_F {
@@ -87,16 +102,36 @@ impl Painter {
                 Err(_) => create_device(D3D_DRIVER_TYPE_WARP)?,
             },
         };
-        let device: IDXGIDevice = device.cast()?;
+        let drawing: IDXGIDevice = device.cast()?;
         let direct2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let graphics = compositor
             .cast::<ICompositorInterop>()?
-            .CreateGraphicsDevice(&direct2d.CreateDevice(&device)?)?;
+            .CreateGraphicsDevice(&direct2d.CreateDevice(&drawing)?)?;
         Ok(Painter {
             compositor: compositor.clone(),
             graphics,
             write: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+            device,
+            software,
         })
+    }
+
+    /// Posts `message` to `hwnd` if the graphics card is reset or its driver
+    /// replaced, which loses every picture painted so far. They must then
+    /// be painted again by a new painter.
+    pub unsafe fn tell_when_lost(&self, hwnd: HWND, message: u32) -> Result<()> {
+        LOST.store(message, Ordering::Relaxed);
+        let gone = CreateEventW(None, false, false, None)?;
+        self.device.cast::<ID3D11Device4>()?.RegisterDeviceRemovedEvent(gone)?;
+        let mut wait = HANDLE::default();
+        RegisterWaitForSingleObject(
+            &mut wait,
+            gone,
+            Some(lost),
+            Some(hwnd.0 as *const c_void),
+            INFINITE,
+            WT_EXECUTEONLYONCE,
+        )
     }
 
     /// A picture of the given size in pixels, painted by `paint`.
