@@ -17,6 +17,7 @@ Add-Type -Namespace Native -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint thread);
 [DllImport("user32.dll")] public static extern int GetKeyboardLayoutList(int count, IntPtr list);
 [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int cx, int cy, uint flags);
 '@
 $program = 'target\release\beautiful-taskbar.exe'
 $notes = 'target\release\beautiful-taskbar-error.txt'
@@ -443,6 +444,97 @@ Point 5 60
 Wait 2
 Shot '15-hidden-again'
 Stop-Dock 'third run'
+
+# 4. The notification area with a real program in it: Telegram, built on Qt
+# as OBS is, started before the dock so that its icon is already there.
+Remove-Item $choices -Recurse -ErrorAction SilentlyContinue
+$telegram = $null
+try {
+    Invoke-WebRequest 'https://telegram.org/dl/desktop/win64_portable' -OutFile telegram.zip
+    Expand-Archive telegram.zip -DestinationPath telegram -Force
+    $telegram = Start-Process (Get-ChildItem telegram -Recurse -Filter Telegram.exe | Select-Object -First 1).FullName -PassThru
+    Wait 20
+} catch {
+    Write-Output "Telegram could not be fetched, so its icon is not tried: $_"
+}
+Start-Dock
+Wait 3
+$bar = [Native.Win]::FindWindow('BeautifulTaskbarMenuBar', 'Menu Bar')
+# Icons stand 30 apart, the newest last before the keyboard's language.
+$newest = [Native.Win]::GetProp($bar, 'BeautifulTaskbar.LanguageAt').ToInt32() - 28
+function Front-Owner {
+    $owner = 0
+    [Native.Win]::GetWindowThreadProcessId([Native.Win]::GetForegroundWindow(), [ref]$owner) | Out-Null
+    $owner
+}
+if ($telegram -and -not $telegram.HasExited) {
+    # A right click on its icon must bring up Telegram's own menu.
+    $found = $false
+    $main = $telegram.MainWindowHandle
+    for ($n = 0; $n -lt 6 -and -not $found; $n++) {
+        Point ($newest - 30 * $n) 14
+        Click 8 16
+        Wait 1.5
+        $found = (Front-Owner) -eq $telegram.Id -and [Native.Win]::GetForegroundWindow() -ne $main
+        if ($found) { Shot '16-telegram-menu' }
+        [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+        Wait 0.5
+    }
+    Write-Output "Telegram's icon in the menu bar: its menu $(if ($found) { 'opened' } else { 'did not open' })"
+    if (-not $found) {
+        Shot '16-no-telegram-menu'
+        $script:failed = $true
+    }
+}
+
+# Explorer moves its taskbar in front of all windows now and then. The dock
+# must step back in front of it at once, or it would miss the icons of
+# programs started after that.
+$real = Taskbar
+[Native.Win]::SetWindowPos($real, [IntPtr](-1), 0, 0, 0, 0, 0x13) | Out-Null
+Wait 0.5
+if ([Native.Win]::FindWindow('Shell_TrayWnd', $null) -eq $real) {
+    Write-Output 'the dock did not step back in front of the Windows taskbar'
+    $script:failed = $true
+}
+$script:clicks = 0
+$script:doubles = 0
+$script:menus = 0
+$menu = New-Object System.Windows.Forms.ContextMenuStrip
+$menu.Items.Add('Test item') | Out-Null
+$menu.add_Opened({ $script:menus++ })
+$icon = New-Object System.Windows.Forms.NotifyIcon
+$icon.Icon = [System.Drawing.SystemIcons]::Information
+$icon.Text = 'Test icon'
+$icon.ContextMenuStrip = $menu
+$icon.add_MouseClick({ $script:clicks++ })
+$icon.add_MouseDoubleClick({ $script:doubles++ })
+$icon.Visible = $true
+Wait 2
+$newest = [Native.Win]::GetProp($bar, 'BeautifulTaskbar.LanguageAt').ToInt32() - 28
+Point $newest 14
+Click 2 4
+Wait 1
+Click 2 4
+Wait 0.15
+Click 2 4
+Wait 1
+Click 8 16
+Wait 1.5
+Shot '17-menu-of-an-icon-added-later'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Wait 0.5
+$menu.Close()
+Write-Output "an icon added after the taskbar came forward: $($script:clicks) clicks, $($script:doubles) double click(s), $($script:menus) menu(s)"
+if ($script:clicks -lt 2 -or $script:doubles -ne 1 -or $script:menus -ne 1) {
+    Write-Output 'it should have had clicks, one double click and one menu'
+    $script:failed = $true
+}
+$icon.Visible = $false
+$icon.Dispose()
+Point 5 60
+Stop-Dock 'fourth run'
+if ($telegram -and -not $telegram.HasExited) { $telegram.Kill() }
 Desktop 'at the end' 'shown' ($screen.Height - 48)
 
 foreach ($pad in $notepad, $second) { if (-not $pad.HasExited) { $pad.Kill() } }

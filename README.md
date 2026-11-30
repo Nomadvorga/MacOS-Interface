@@ -7,9 +7,13 @@ for the Windows taskbar.
   tile and the Recycle Bin. Magnification that follows the pointer, name
   labels, the launch bounce, icons that slide in and out as apps open and
   close. Drag an icon to move it; it stays where you put it.
+- **Window previews**: point at an app with several windows and a live
+  picture of each appears above its icon. Click one to switch to it, or
+  its × to close just that window.
 - **Menu bar** along the top: the Windows mark with a system menu, the name
   of the app in front, the notification area's icons (OBS, Telegram,
-  Discord and the like), a Control Centre button and the clock.
+  Discord and the like), the keyboard's language, a Control Centre button,
+  a bell for the notifications and the clock.
 - **Liquid Glass**: the blurred screen behind, lit along its edge like a
   thick pane, with a soft shadow under it. Light and dark follow Windows.
 - Hides the Windows taskbar, keeps other windows off the dock and the menu
@@ -31,17 +35,20 @@ Windows 11.
 | | |
 |---|---|
 | Click an icon | Opens the app, or brings it to the front. A click on the app in front goes on to its next window, or puts its only window away. |
+| Point at an icon | Its name; for an app with two or more windows, live previews of them. Click a preview to switch to that window, its × to close it. |
 | Right-click an icon | Its windows, to pick one; New Window; Keep in Dock; Close. |
 | Drag an icon | Moves it along the dock and keeps it there. |
 | Right-click anywhere on the dock | Turn Hiding On, Turn Magnification On, Dock Settings…, Task Manager, Quit. |
 | The Windows mark in the menu bar | About This PC, System Settings, Dock Settings, Task Manager, Lock Screen, Sign Out, Restart, Shut Down. |
 | The app's name in the menu bar | Hide or quit the app in front. |
-| An icon in the menu bar | Left and right clicks go to its program, as in the notification area. |
-| The switches and the clock | Windows' quick settings, and its notifications with the calendar. |
+| An icon in the menu bar | Left, right and double clicks go to its program, as in the notification area. |
+| The language (EN, RU, …) | A menu of the keyboard's languages, to switch the app in front to one. It also follows Win+Space and Alt+Shift. |
+| The switches | Windows' quick settings. |
+| The bell and the clock | Windows' notifications with the calendar. |
 
 **Dock Settings** has sliders for Size, Magnification and Liquid Glass
 (clear to tinted), and switches for hiding the dock, the launch bounce, the
-dots under open apps, the menu bar, the notification-area icons, hiding the
+dots under open apps, the window previews, the menu bar, the notification-area icons, hiding the
 Windows taskbar and starting with Windows. Everything takes effect as you
 move it.
 
@@ -59,6 +66,8 @@ program's memory.
   already blurred, and bending it like a lens would mean recording the
   screen all the time, which costs the graphics card. The glass is lit and
   shaded instead.
+- Windows' own status icons (network, sound, battery) are not programs'
+  icons and are not in the menu bar; the Control Centre button opens them.
 - The front app's own menus (File, Edit, …) in the menu bar, the genie
   effect, the dock on the left or right edge, more than the main screen.
 - A program running as administrator cannot be switched to or closed by the
