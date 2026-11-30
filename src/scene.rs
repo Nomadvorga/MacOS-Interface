@@ -13,7 +13,6 @@ use std::rc::Rc;
 
 use windows::core::{h, Interface, Result, HSTRING};
 use windows::Foundation::TimeSpan;
-use windows::Win32::Foundation::HWND;
 use windows::UI::Color;
 use windows::UI::Composition::{
     AnimationIterationBehavior, CompositionEasingFunction, CompositionPropertySet,
@@ -82,7 +81,7 @@ struct Tile {
 
 pub struct Scene {
     compositor: Compositor,
-    painter: Painter,
+    painter: Rc<Painter>,
     root: ContainerVisual,
     /// Everything; slides down when the dock hides.
     dock: ContainerVisual,
@@ -125,7 +124,7 @@ fn at(x: f32, y: f32) -> Vector3 {
 }
 
 impl Scene {
-    pub fn new(compositor: &Compositor, painter: Painter, look: Look) -> Result<Scene> {
+    pub fn new(compositor: &Compositor, painter: Rc<Painter>, look: Look) -> Result<Scene> {
         let root = compositor.CreateContainerVisual()?;
         let dock = compositor.CreateContainerVisual()?;
         let glass = Glass::new(compositor)?;
@@ -219,12 +218,11 @@ impl Scene {
         visual.StartAnimation(h!("Opacity"), &fade)
     }
 
-    /// Replaces the painter after the graphics card lost what it painted;
-    /// the next `show` paints everything anew.
-    pub unsafe fn repaint(&mut self, hwnd: HWND, lost: u32) -> Result<()> {
+    /// Takes up a new painter after the graphics card lost what the old
+    /// one painted; the next `show` paints everything anew.
+    pub fn repaint(&mut self, painter: Rc<Painter>) {
         self.plan = None;
-        self.painter = Painter::new(&self.compositor, self.painter.software)?;
-        self.painter.tell_when_lost(hwnd, lost)
+        self.painter = painter;
     }
 
     /// Changes the look; the next `show` builds everything anew.

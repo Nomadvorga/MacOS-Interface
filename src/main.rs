@@ -4,6 +4,8 @@
 #[cfg(windows)]
 mod apps;
 #[cfg(windows)]
+mod bar;
+#[cfg(windows)]
 mod dock;
 #[cfg(windows)]
 mod draw;
@@ -18,6 +20,8 @@ mod scene;
 mod settings;
 #[cfg(windows)]
 mod taskbar;
+#[cfg(windows)]
+mod tray;
 
 fn main() {
     #[cfg(windows)]

@@ -108,7 +108,7 @@ $notepad = Start-Process notepad -PassThru
 Wait 2
 $second = Start-Process notepad -PassThru
 Wait 2
-Point 5 5
+Point 5 60
 
 # 1. As it comes: the dock in place of the Windows taskbar.
 Remove-Item $choices -Recurse -ErrorAction SilentlyContinue
@@ -116,12 +116,42 @@ Desktop 'before the dock'
 Start-Dock
 Desktop 'with the dock'
 Shot '01-rest'
+
+# A program's icon in the notification area must turn up in the menu bar,
+# and a click on it there must reach the program.
+if ([Native.Win]::FindWindow('BeautifulTaskbarMenuBar', 'Menu Bar') -eq [IntPtr]::Zero) {
+    Write-Output 'there is no menu bar'
+    $script:failed = $true
+}
+$script:clicks = 0
+$icon = New-Object System.Windows.Forms.NotifyIcon
+$icon.Icon = [System.Drawing.SystemIcons]::Information
+$icon.Text = 'Test icon'
+$icon.add_MouseClick({ $script:clicks++ })
+$icon.Visible = $true
+Wait 2
+Shot '01b-menu-bar-with-an-icon'
+for ($x = $screen.Width - 228; $x -lt $screen.Width - 150 -and $script:clicks -eq 0; $x += 8) {
+    [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point $x, 14
+    Wait 0.3
+    Click 2 4
+    Wait 0.4
+}
+if ($script:clicks -eq 0) {
+    Write-Output 'a click on the icon in the menu bar did not reach its program'
+    $script:failed = $true
+} else {
+    Write-Output "the icon in the menu bar passed a click on to its program (pointer at $x)"
+}
+$icon.Visible = $false
+$icon.Dispose()
+Point 5 60
 $row = $screen.Height - 40
 Point $middle $row
 Shot '02-pointer-on-notepad'
 Point ($middle - 64) $row
 Shot '03-pointer-on-edge'
-Point 5 5
+Point 5 60
 Shot '04-pointer-away'
 
 # Notepad is in front, so a click on its icon puts it away and the next
@@ -150,7 +180,7 @@ Click 2 4
 Wait 0.3
 Shot '07-edge-starting'
 Wait 8
-Point 5 5
+Point 5 60
 Shot '08-edge-open'
 Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Wait 3
@@ -165,7 +195,7 @@ Point ($middle - 64) $row
 Point ($middle - 122) $row
 [Native.Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
 Wait 1
-Point 5 5
+Point 5 60
 Shot '09b-notepad-moved-to-the-front'
 
 # The settings window, opened from the menu of the Start tile: Size all the
@@ -175,7 +205,7 @@ Click 8 16
 Wait 1
 [System.Windows.Forms.SendKeys]::SendWait('{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}')
 Wait 2
-$settings = [Native.Win]::FindWindow('BeautifulTaskbarSettings', $null)
+$settings = [Native.Win]::FindWindow('BeautifulTaskbarSettings', 'Dock Settings')
 Desktop 'with the settings open'
 Shot '09c-settings'
 if ($settings -eq [IntPtr]::Zero) {
@@ -195,7 +225,7 @@ if ($settings -eq [IntPtr]::Zero) {
     [System.Windows.Forms.SendKeys]::SendWait('%{F4}')
     Wait 1
 }
-Point 5 5
+Point 5 60
 
 $script:dock.Refresh()
 Write-Output ('so far: {0:N1} MB of memory, {1:N0} ms of processor time' -f ($script:dock.WorkingSet64 / 1MB), $script:dock.TotalProcessorTime.TotalMilliseconds)
@@ -221,7 +251,7 @@ Desktop 'beside the Windows taskbar'
 Shot '10-large-other-look'
 Point $middle ($screen.Height - 100)
 Shot '11-large-pointer'
-Point 5 5
+Point 5 60
 Stop-Dock 'second run'
 Set-ItemProperty $theme SystemUsesLightTheme ([int]$light) -Type DWord
 
@@ -239,7 +269,7 @@ Point $middle ($screen.Height - 1)
 Shot '13-back'
 Point $middle ($screen.Height - 30)
 Shot '14-small-pointer'
-Point 5 5
+Point 5 60
 Wait 2
 Shot '15-hidden-again'
 Stop-Dock 'third run'

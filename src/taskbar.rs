@@ -8,15 +8,16 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, ABE_BOTTOM, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
+    SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
     ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetWindowThreadProcessId, ShowWindow, EVENT_OBJECT_SHOW,
+    FindWindowExW, GetWindowThreadProcessId, ShowWindow, EVENT_OBJECT_SHOW,
     SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT,
 };
 
 use crate::settings;
+use crate::tray;
 
 thread_local! {
     /// The taskbar's windows while they are hidden.
@@ -31,7 +32,8 @@ fn message(hwnd: HWND) -> APPBARDATA {
 /// The taskbar on the main screen first, then those on the other screens.
 unsafe fn bars() -> Vec<HWND> {
     let mut bars = Vec::new();
-    if let Ok(main) = FindWindowW(w!("Shell_TrayWnd"), None) {
+    // Not the dock's own stand-in of the same name.
+    if let Some(main) = tray::real() {
         bars.push(main);
     }
     let mut last = None;
@@ -126,21 +128,24 @@ pub unsafe fn leave(hwnd: HWND) {
     SHAppBarMessage(ABM_REMOVE, &mut message(hwnd));
 }
 
-/// Where along the bottom a strip `wanted` could go without covering
-/// another bar.
-pub unsafe fn offer(hwnd: HWND, wanted: RECT) -> RECT {
+/// Where along the bottom of the screen, or the top, a strip `wanted` could
+/// go without covering another bar.
+pub unsafe fn offer(hwnd: HWND, wanted: RECT, top: bool) -> RECT {
     let mut data = message(hwnd);
-    data.uEdge = ABE_BOTTOM;
+    data.uEdge = if top { ABE_TOP } else { ABE_BOTTOM };
     data.rc = wanted;
     SHAppBarMessage(ABM_QUERYPOS, &mut data);
     let tall = wanted.bottom - wanted.top;
-    RECT { top: data.rc.bottom - tall, ..data.rc }
+    match top {
+        true => RECT { bottom: data.rc.top + tall, ..data.rc },
+        false => RECT { top: data.rc.bottom - tall, ..data.rc },
+    }
 }
 
 /// Keeps other windows out of `strip`.
-pub unsafe fn keep(hwnd: HWND, strip: RECT) {
+pub unsafe fn keep(hwnd: HWND, strip: RECT, top: bool) {
     let mut data = message(hwnd);
-    data.uEdge = ABE_BOTTOM;
+    data.uEdge = if top { ABE_TOP } else { ABE_BOTTOM };
     data.rc = strip;
     SHAppBarMessage(ABM_SETPOS, &mut data);
 }

@@ -30,7 +30,7 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LWIN,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN,
 };
 use windows::Win32::UI::Shell::{
     IShellItem, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName,
@@ -345,6 +345,11 @@ pub unsafe fn title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&title[..length])
 }
 
+/// Runs a program with these arguments.
+pub unsafe fn run(program: &str, arguments: &str) {
+    ShellExecuteW(None, w!("open"), &HSTRING::from(program), &HSTRING::from(arguments), None, SW_SHOWNORMAL);
+}
+
 pub unsafe fn start(id: &str) {
     // A program started by its path expects to run in its own folder.
     let folder = Path::new(id)
@@ -374,11 +379,19 @@ pub unsafe fn empty_bin(owner: HWND) {
     let _ = SHEmptyRecycleBinW(Some(owner), None, 0);
 }
 
-/// Presses and lets go of the Windows key, which opens the Start menu.
-pub unsafe fn open_start_menu() {
-    let key = |flags| INPUT {
+/// Presses and lets go of the Windows key, which opens the Start menu; or,
+/// with `and`, of the Windows key together with that key, as Windows+A
+/// opens the quick settings.
+pub unsafe fn press_windows_key(and: Option<u8>) {
+    let key = |key: VIRTUAL_KEY, flags| INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_LWIN, dwFlags: flags, ..Default::default() } },
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() } },
     };
-    SendInput(&[key(Default::default()), key(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32);
+    let mut keys = vec![key(VK_LWIN, Default::default())];
+    if let Some(and) = and {
+        keys.push(key(VIRTUAL_KEY(and as u16), Default::default()));
+        keys.push(key(VIRTUAL_KEY(and as u16), KEYEVENTF_KEYUP));
+    }
+    keys.push(key(VK_LWIN, KEYEVENTF_KEYUP));
+    SendInput(&keys, size_of::<INPUT>() as i32);
 }

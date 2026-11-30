@@ -29,7 +29,8 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_METRICS,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_TEXT_METRICS,
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -232,6 +233,76 @@ impl Painter {
             );
             Ok(())
         })
+    }
+
+    /// The Windows mark in one colour, for the menu bar.
+    pub unsafe fn mark(&self, side: f32, shade: f32) -> Result<CompositionSurfaceBrush> {
+        self.picture(side, side, |context| {
+            let ink = context.CreateSolidColorBrush(&colour(shade, shade, shade, 0.92), None)?;
+            let pane = (side * 0.46).round();
+            for (across, down) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let left = across * (side - pane);
+                let top = down * (side - pane);
+                context.FillRectangle(&D2D_RECT_F { left, top, right: left + pane, bottom: top + pane }, &ink);
+            }
+            Ok(())
+        })
+    }
+
+    /// Two little switches, the Mac's sign for its Control Centre.
+    pub unsafe fn switches(&self, side: f32, shade: f32) -> Result<CompositionSurfaceBrush> {
+        self.picture(side, side, |context| {
+            let ink = context.CreateSolidColorBrush(&colour(shade, shade, shade, 0.92), None)?;
+            let tall = (side * 0.36).round();
+            let stroke = (side * 0.09).max(1.0);
+            let half = stroke / 2.0;
+            for (top, knob_right) in [(side * 0.08, false), (side * 0.56, true)] {
+                let body = rounded(half, top + half, side - half, top + tall - half, tall / 2.0);
+                context.DrawRoundedRectangle(&body, &ink, stroke, None);
+                let radius = tall / 2.0 - stroke * 1.4;
+                let x = if knob_right { side - tall / 2.0 } else { tall / 2.0 };
+                context.FillEllipse(
+                    &D2D1_ELLIPSE { point: Vector2 { X: x, Y: top + tall / 2.0 }, radiusX: radius, radiusY: radius },
+                    &ink,
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// A line of text on nothing, and its size.
+    pub unsafe fn words(
+        &self,
+        text: &str,
+        size: f32,
+        bold: bool,
+        shade: f32,
+    ) -> Result<(CompositionSurfaceBrush, f32, f32)> {
+        let format = self.write.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_MEDIUM },
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!(""),
+        )?;
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let layout = self.write.CreateTextLayout(&text, &format, 4000.0, size * 3.0)?;
+        let mut written = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut written)?;
+        let (width, height) = (written.width.ceil().max(1.0), written.height.ceil().max(1.0));
+        let brush = self.picture(width, height, |context| {
+            context.DrawTextLayout(
+                Vector2 { X: 0.0, Y: 0.0 },
+                &layout,
+                &context.CreateSolidColorBrush(&colour(shade, shade, shade, 0.92), None)?,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+            Ok(())
+        })?;
+        Ok((brush, width, height))
     }
 
     /// A name on a small rounded plate, and the plate's size.

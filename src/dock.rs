@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::Write;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, Result, BOOL, HSTRING, PCWSTR};
@@ -19,6 +20,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::{
@@ -40,7 +42,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, KillTimer,
     LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TrackPopupMenu, HMENU, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MA_NOACTIVATE,
+    MessageBoxW, ShowWindow, TrackPopupMenu, HMENU, IDYES, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO,
+    TPM_TOPALIGN, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MA_NOACTIVATE,
     MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SW_HIDE,
     SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
     WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN,
@@ -51,12 +54,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::UI::Composition::Compositor;
 
 use crate::apps::{self, Known};
+use crate::bar::{self, Bar, Spot};
 use crate::draw::Painter;
 use crate::layout::{self, Kind, Plan, Style};
 use crate::scene::{Art, Look, Piece, Scene};
 use crate::prefs::{self, Change, Values};
 use crate::settings::{self, Settings, USUAL_MAGNIFY};
 use crate::taskbar;
+use crate::tray;
 
 const CLASS: PCWSTR = w!("BeautifulTaskbar");
 const ERROR_FILE: &str = "beautiful-taskbar-error.txt";
@@ -65,6 +70,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_BAR: u32 = WM_APP + 2;
 /// The graphics card lost the dock's pictures.
 const WM_REPAINT: u32 = WM_APP + 3;
+/// The notification area's icons changed.
+const WM_ICONS: u32 = WM_APP + 4;
 const TRAY_ID: u32 = 1;
 /// Sent when the pointer leaves the window, once asked for.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -97,6 +104,17 @@ const CMD_QUIT: usize = 13;
 const CMD_TASKS: usize = 14;
 const CMD_MAGNIFY: usize = 15;
 const CMD_SETTINGS: usize = 16;
+const CMD_ABOUT: usize = 20;
+const CMD_SYSTEM: usize = 21;
+const CMD_LOCK: usize = 22;
+const CMD_SIGN_OUT: usize = 23;
+const CMD_RESTART: usize = 24;
+const CMD_SHUT_DOWN: usize = 25;
+const CMD_HIDE: usize = 26;
+/// How long after asking programs for their notification-area icons the
+/// same call, which Explorer makes when it restarts, is taken to be the
+/// dock's own.
+const OWN_CALL: Duration = Duration::from_secs(3);
 /// The first of an app's windows in its menu.
 const CMD_WINDOW: usize = 400;
 /// How far the pointer travels with the button down before an icon is
@@ -143,12 +161,21 @@ struct Drag {
 /// Things to do once the dock's state is no longer borrowed, because they
 /// let Windows call back into this window.
 enum Then {
-    Menu(HMENU),
+    /// A menu at the pointer: above it, or below when `true`.
+    Menu(HMENU, bool),
     Open(String),
     Forward(HWND),
-    Minimize(HWND),
+    Minimize(Vec<HWND>),
     Close(Vec<HWND>),
     StartMenu,
+    /// The Windows key together with this one.
+    WindowsKey(u8),
+    /// A click on a notification-area icon; `true` for the right button.
+    Icon(u64, bool),
+    /// After the user says yes to the question: `shutdown` with these
+    /// arguments.
+    Ask(&'static str, &'static str),
+    Lock,
     EmptyBin,
     Visible(bool),
     Settings(Values, bool, f32),
@@ -158,7 +185,15 @@ enum Then {
 struct Dock {
     hwnd: HWND,
     settings: Settings,
+    compositor: Compositor,
+    painter: Rc<Painter>,
     scene: Scene,
+    /// The menu bar along the top, when the user wants one.
+    bar: Option<Bar>,
+    /// The app in front, by its key.
+    front: Option<String>,
+    /// Until then, a call for notification-area icons is the dock's own.
+    own_call: Instant,
     plan: Plan,
     items: Vec<Item>,
     /// Kept apps: what starts each and what its windows are recognised by.
@@ -258,7 +293,7 @@ pub fn run() -> Result<()> {
             .cast::<ICompositorDesktopInterop>()?
             .CreateDesktopWindowTarget(hwnd, false)?;
         let software = arguments.iter().any(|argument| argument == "--software");
-        let painter = Painter::new(&compositor, software)?;
+        let painter = Rc::new(Painter::new(&compositor, software)?);
         if let Err(error) = painter.tell_when_lost(hwnd, WM_REPAINT) {
             note(&format!("{error:?}"));
         }
@@ -272,7 +307,7 @@ pub fn run() -> Result<()> {
             magnify: settings.swell(),
             dots: settings.dots,
         };
-        let scene = Scene::new(&compositor, painter, look)?;
+        let scene = Scene::new(&compositor, painter.clone(), look)?;
         target.SetRoot(scene.visual())?;
 
         let shell_changed = RegisterWindowMessageW(w!("SHELLHOOK"));
@@ -283,7 +318,12 @@ pub fn run() -> Result<()> {
         let mut dock = Dock {
             hwnd,
             settings,
+            compositor,
+            painter,
             scene,
+            bar: None,
+            front: None,
+            own_call: Instant::now(),
             plan: layout::plan(0.0, Style { icon: 52.0, magnify: 1.0, scale: 1.0 }, &[]),
             items: Vec::new(),
             pins: Vec::new(),
@@ -318,6 +358,7 @@ pub fn run() -> Result<()> {
         }
         dock.measure();
         tried(dock.scene.restyle(dock.style()));
+        dock.raise_bar();
         dock.look(false);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if dock.settings.hiding {
@@ -360,7 +401,7 @@ fn tried(done: Result<()>) {
 }
 
 /// Lets the compositor show this window the screen behind it.
-unsafe fn show_what_is_behind(hwnd: HWND) {
+pub unsafe fn show_what_is_behind(hwnd: HWND) {
     let on = BOOL::from(true);
     let asked = DwmSetWindowAttribute(
         hwnd,
@@ -523,6 +564,20 @@ impl Dock {
             self.arrange(animate);
         }
 
+        // The menu bar names the app in front.
+        let front = GetForegroundWindow();
+        let in_front = self.items.iter().find(|item| item.windows.contains(&front));
+        self.front = in_front.map(|item| item.key.clone());
+        if let Some(bar) = &mut self.bar {
+            tried(bar.app(in_front.map_or("Desktop", |item| item.name.as_str())));
+            // Keep hearing about the notification area's icons, and drop
+            // those of programs that have gone.
+            tray::stay_first();
+            if tray::tidy() {
+                tried(bar.icons(&tray::shown()));
+            }
+        }
+
         // An app that has opened a window has started.
         let items = &self.items;
         let scene = &self.scene;
@@ -591,10 +646,10 @@ impl Dock {
             self.kept.map_or(self.screen.bottom, |strip| strip.bottom)
         } else {
             let wanted = RECT { top: self.screen.bottom - self.plan.strip(), ..self.screen };
-            let strip = taskbar::offer(self.hwnd, wanted);
+            let strip = taskbar::offer(self.hwnd, wanted, false);
             if self.kept != Some(strip) {
                 self.kept = Some(strip);
-                taskbar::keep(self.hwnd, strip);
+                taskbar::keep(self.hwnd, strip, false);
             }
             strip.bottom
         };
@@ -733,7 +788,7 @@ impl Dock {
                     // Already in front: go on to its next window, or put its
                     // only window away.
                     Some(_) if item.windows.len() > 1 => Then::Forward(*item.windows.last()?),
-                    Some(_) => Then::Minimize(front),
+                    Some(_) => Then::Minimize(vec![front]),
                     None => Then::Forward(item.windows[0]),
                 })
             }
@@ -847,10 +902,125 @@ impl Dock {
             CMD_SETTINGS => return Some(Then::Settings(self.values(), self.dark, self.scale)),
             CMD_QUIT => return Some(Then::Quit),
             CMD_TASKS => return Some(Then::Open("taskmgr.exe".to_string())),
+            CMD_ABOUT => return Some(Then::Open("ms-settings:about".to_string())),
+            CMD_SYSTEM => return Some(Then::Open("ms-settings:".to_string())),
+            CMD_LOCK => return Some(Then::Lock),
+            CMD_SIGN_OUT => return Some(Then::Ask("Are you sure you want to sign out now?", "/l")),
+            CMD_RESTART => {
+                return Some(Then::Ask("Are you sure you want to restart your computer now?", "/r /t 0"));
+            }
+            CMD_SHUT_DOWN => {
+                return Some(Then::Ask("Are you sure you want to shut down your computer now?", "/s /t 0"));
+            }
+            CMD_HIDE => return Some(Then::Minimize(self.items.get(index?)?.windows.clone())),
             _ if command >= CMD_WINDOW => {
                 return self.menu_windows.get(command - CMD_WINDOW).map(|&window| Then::Forward(window));
             }
             _ => {}
+        }
+        None
+    }
+
+    /// Puts up the menu bar, and starts noting the notification area's
+    /// icons for it, as far as the settings ask for them.
+    unsafe fn raise_bar(&mut self) {
+        if !self.settings.bar {
+            return;
+        }
+        if self.bar.is_none() {
+            match Bar::new(&self.compositor, self.painter.clone(), bar_event) {
+                Ok(bar) => self.bar = Some(bar),
+                Err(error) => return note(&format!("{error:?}")),
+            }
+        }
+        self.fit_bar();
+        if self.settings.tray {
+            self.own_call = Instant::now() + OWN_CALL;
+            tried(tray::start(self.hwnd, WM_ICONS));
+        } else {
+            tray::stop();
+        }
+        self.place_tray();
+    }
+
+    unsafe fn drop_bar(&mut self) {
+        tray::stop();
+        if let Some(bar) = self.bar.take() {
+            bar.close();
+        }
+    }
+
+    /// Lays the menu bar out for the screen and look of the moment.
+    unsafe fn fit_bar(&mut self) {
+        if let Some(bar) = &mut self.bar {
+            tried(bar.fit(self.screen, self.scale, self.dark, self.settings.glass));
+            tried(bar.icons(&tray::shown()));
+        }
+        self.place_tray();
+    }
+
+    unsafe fn place_tray(&self) {
+        if let Some(place) = self.bar.as_ref().and_then(|bar| bar.place()) {
+            tray::place(place);
+        }
+    }
+
+    /// The menu under the Windows mark, after the Mac's Apple menu.
+    unsafe fn system_menu(&mut self) -> HMENU {
+        let menu = CreatePopupMenu().unwrap_or_default();
+        let add = |command: usize, text: &str| {
+            let _ = AppendMenuW(menu, MF_STRING, command, &HSTRING::from(text));
+        };
+        let line = || {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        };
+        self.menu_for = None;
+        self.menu_open = true;
+        add(CMD_ABOUT, "About This PC");
+        line();
+        add(CMD_SYSTEM, "System Settings…");
+        add(CMD_SETTINGS, "Dock Settings…");
+        add(CMD_TASKS, "Task Manager");
+        line();
+        add(CMD_LOCK, "Lock Screen");
+        add(CMD_SIGN_OUT, "Sign Out…");
+        add(CMD_RESTART, "Restart…");
+        add(CMD_SHUT_DOWN, "Shut Down…");
+        menu
+    }
+
+    /// The menu under the name of the app in front.
+    unsafe fn front_menu(&mut self) -> Option<HMENU> {
+        let item = self.items.iter().find(|item| Some(&item.key) == self.front.as_ref())?;
+        let menu = CreatePopupMenu().ok()?;
+        let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE, &HSTRING::from(format!("Hide {}", item.name)));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_CLOSE, &HSTRING::from(format!("Quit {}", item.name)));
+        self.menu_for = Some(item.key.clone());
+        self.menu_open = true;
+        Some(menu)
+    }
+
+    /// Something happened on the menu bar.
+    unsafe fn bar_event(&mut self, event: bar::Event) -> Option<Then> {
+        match event {
+            bar::Event::Minute => {
+                if let Some(bar) = &mut self.bar {
+                    tried(bar.tick());
+                }
+                tray::stay_first();
+            }
+            bar::Event::Moved => self.fit_bar(),
+            bar::Event::Click(x, right) => {
+                return match self.bar.as_ref()?.spot(x)? {
+                    Spot::Mark => Some(Then::Menu(self.system_menu(), true)),
+                    Spot::App => Some(Then::Menu(self.front_menu()?, true)),
+                    Spot::Icon(key) => Some(Then::Icon(key, right)),
+                    // Windows' quick settings and its notifications with
+                    // the calendar.
+                    Spot::Switches => Some(Then::WindowsKey(b'A')),
+                    Spot::Clock => Some(Then::WindowsKey(b'N')),
+                };
+            }
         }
         None
     }
@@ -883,6 +1053,9 @@ impl Dock {
             Change::Slider(_, value) => {
                 self.settings.glass = value;
                 tried(self.scene.tint(value));
+                if let Some(bar) = &self.bar {
+                    tried(bar.tint(value));
+                }
             }
             Change::Holding(held) => {
                 self.adjusting = held;
@@ -914,8 +1087,21 @@ impl Dock {
                         self.settings.dots = on;
                         self.restyle();
                     }
-                    prefs::BAR => self.settings.bar = on,
-                    prefs::TRAY => self.settings.tray = on,
+                    prefs::BAR => {
+                        self.settings.bar = on;
+                        match on {
+                            true => {
+                                self.raise_bar();
+                                self.look(false);
+                            }
+                            false => self.drop_bar(),
+                        }
+                    }
+                    prefs::TRAY => {
+                        self.settings.tray = on;
+                        self.raise_bar();
+                        self.fit_bar();
+                    }
                     prefs::REPLACE => {
                         self.settings.replace = on;
                         match on {
@@ -937,6 +1123,23 @@ impl Dock {
     unsafe fn restyle(&mut self) {
         tried(self.scene.restyle(self.style()));
         self.arrange(false);
+    }
+
+    /// Paints everything again with a new painter, the graphics card having
+    /// lost what the old one painted.
+    unsafe fn repaint(&mut self) {
+        let painter = match Painter::new(&self.compositor, self.painter.software) {
+            Ok(painter) => Rc::new(painter),
+            Err(error) => return note(&format!("{error:?}")),
+        };
+        tried(painter.tell_when_lost(self.hwnd, WM_REPAINT));
+        self.painter = painter.clone();
+        self.scene.repaint(painter.clone());
+        self.arrange(false);
+        if let Some(bar) = &mut self.bar {
+            tried(bar.repaint(painter));
+            tried(bar.icons(&tray::shown()));
+        }
     }
 
     unsafe fn handle(&mut self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Then> {
@@ -980,12 +1183,12 @@ impl Dock {
             }
             WM_RBUTTONUP => {
                 self.pointer(x, y, false);
-                return Some(Then::Menu(self.menu(self.hovered)));
+                return Some(Then::Menu(self.menu(self.hovered), false));
             }
             WM_TRAY => {
                 let event = lparam.0 as u32;
                 if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-                    return Some(Then::Menu(self.menu(None)));
+                    return Some(Then::Menu(self.menu(None), false));
                 }
             }
             WM_BAR => match wparam.0 as u32 {
@@ -1034,13 +1237,16 @@ impl Dock {
                 let resized = self.measure();
                 if recoloured || resized {
                     self.restyle();
+                    self.fit_bar();
                 } else if free != self.free {
                     self.stand();
                 }
             }
-            WM_REPAINT => {
-                tried(self.scene.repaint(self.hwnd, WM_REPAINT));
-                self.arrange(false);
+            WM_REPAINT => self.repaint(),
+            WM_ICONS => {
+                if let Some(bar) = &mut self.bar {
+                    tried(bar.icons(&tray::shown()));
+                }
             }
             WM_ENDSESSION => {
                 if wparam.0 != 0 && self.settings.replace {
@@ -1051,6 +1257,9 @@ impl Dock {
                 SetTimer(Some(self.hwnd), TIMER_LOOK, LOOK_AFTER, None);
             }
             _ if message == self.shell_restarted => {
+                if Instant::now() < self.own_call {
+                    return None;
+                }
                 // Explorer started again: it has a new taskbar and has
                 // forgotten both the tray icon and the dock's strip.
                 add_tray_icon(self.hwnd);
@@ -1060,6 +1269,10 @@ impl Dock {
                     taskbar::hide();
                 }
                 self.stand();
+                if let Some(bar) = self.bar.take() {
+                    bar.close();
+                }
+                self.raise_bar();
             }
             _ => {}
         }
@@ -1068,6 +1281,7 @@ impl Dock {
 
     unsafe fn shut_down(&mut self) {
         prefs::close();
+        self.drop_bar();
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray_icon(self.hwnd));
         taskbar::leave(self.hwnd);
         if self.settings.replace {
@@ -1103,6 +1317,16 @@ fn with_dock<T>(work: impl FnOnce(&mut Dock) -> T) -> Option<T> {
     DOCK.with(|dock| dock.try_borrow_mut().ok().and_then(|mut dock| dock.as_mut().map(work)))
 }
 
+/// The menu bar's way of telling the dock what happened on it.
+fn bar_event(event: bar::Event) {
+    let Some((hwnd, mut then)) = with_dock(|dock| (dock.hwnd, unsafe { dock.bar_event(event) })) else {
+        return;
+    };
+    while let Some(step) = then {
+        then = unsafe { carry_out(hwnd, step) };
+    }
+}
+
 /// The settings window's way of telling the dock what the user changed.
 fn settings_changed(change: Change) {
     with_dock(|dock| unsafe { dock.adjust(change) });
@@ -1110,7 +1334,7 @@ fn settings_changed(change: Change) {
 
 unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
     match then {
-        Then::Menu(menu) => {
+        Then::Menu(menu, below) => {
             let mut cursor = POINT::default();
             let _ = GetCursorPos(&mut cursor);
             // Without this the menu does not close when the user clicks
@@ -1118,7 +1342,7 @@ unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
             let _ = SetForegroundWindow(hwnd);
             let command = TrackPopupMenu(
                 menu,
-                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN,
+                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY | if below { TPM_TOPALIGN } else { TPM_BOTTOMALIGN },
                 cursor.x,
                 cursor.y,
                 None,
@@ -1135,9 +1359,25 @@ unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
         }
         Then::Open(id) => apps::start(&id),
         Then::Forward(window) => apps::bring_forward(window),
-        Then::Minimize(window) => apps::minimize(window),
+        Then::Minimize(windows) => windows.into_iter().for_each(|window| apps::minimize(window)),
         Then::Close(windows) => windows.into_iter().for_each(|window| apps::close(window)),
-        Then::StartMenu => apps::open_start_menu(),
+        Then::StartMenu => apps::press_windows_key(None),
+        Then::WindowsKey(key) => apps::press_windows_key(Some(key)),
+        Then::Icon(key, right) => tray::click(key, right),
+        Then::Lock => {
+            let _ = LockWorkStation();
+        }
+        Then::Ask(question, arguments) => {
+            let answer = MessageBoxW(
+                None,
+                &HSTRING::from(question),
+                w!("Beautiful Taskbar"),
+                MB_YESNO | MB_ICONQUESTION | MB_TOPMOST,
+            );
+            if answer == IDYES {
+                apps::run("shutdown.exe", arguments);
+            }
+        }
         Then::EmptyBin => apps::empty_bin(hwnd),
         Then::Visible(visible) => {
             let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -1174,7 +1414,7 @@ unsafe extern "system" fn window_proc(
             return LRESULT(0);
         }
         WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_TRAY
-        | WM_BAR | WM_REPAINT | WM_TIMER | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE
+        | WM_BAR | WM_REPAINT | WM_ICONS | WM_TIMER | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE
         | WM_ENDSESSION => {}
         _ if message != 0 && (message == SHELL_CHANGED.get() || message == SHELL_RESTARTED.get()) => {}
         _ => return DefWindowProcW(hwnd, message, wparam, lparam),
