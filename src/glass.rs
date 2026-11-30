@@ -11,7 +11,7 @@ use windows::UI::Color;
 use windows::UI::Composition::{
     CompositionBackdropBrush, CompositionBrush, CompositionEffectSourceParameter,
     CompositionLinearGradientBrush, CompositionRoundedRectangleGeometry, CompositionSpriteShape,
-    Compositor, ContainerVisual,
+    Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG};
 use windows::Win32::Graphics::Direct2D::CLSID_D2D1Saturation;
@@ -20,18 +20,37 @@ use windows::Win32::System::WinRT::Graphics::Direct2D::{
 };
 use windows_numerics::Vector2;
 
-use crate::layout::Dock;
-
 /// How much stronger colours are behind the glass; 1 leaves them as they are.
 const VIVID: f32 = 1.7;
 /// Width of the bright rim at 100% display scale.
 const RIM: f32 = 1.5;
 
+/// `(position, opacity)` from the top of the glass to the bottom.
+type Fade = [(f32, f32); 3];
+
+/// The wash over the glass for each amount of glass the user can choose,
+/// from clear to tinted: white in the light look, black in the dark one.
+const LIGHT_WASH: [Fade; 3] = [
+    [(0.0, 0.14), (0.45, 0.05), (1.0, 0.10)],
+    [(0.0, 0.30), (0.45, 0.15), (1.0, 0.22)],
+    [(0.0, 0.66), (0.45, 0.54), (1.0, 0.60)],
+];
+const DARK_WASH: [Fade; 3] = [
+    [(0.0, 0.06), (0.45, 0.10), (1.0, 0.14)],
+    [(0.0, 0.26), (0.45, 0.32), (1.0, 0.38)],
+    [(0.0, 0.58), (0.45, 0.64), (1.0, 0.70)],
+];
+/// Light caught by the rim: brightest along the top edge.
+const LIGHT_RIM: Fade = [(0.0, 0.80), (0.5, 0.18), (1.0, 0.45)];
+const DARK_RIM: Fade = [(0.0, 0.50), (0.5, 0.10), (1.0, 0.28)];
+
 pub struct Glass {
+    compositor: Compositor,
     root: ContainerVisual,
     outline: CompositionRoundedRectangleGeometry,
     rim: CompositionRoundedRectangleGeometry,
     stroke: CompositionSpriteShape,
+    wash: SpriteVisual,
 }
 
 impl Glass {
@@ -45,59 +64,75 @@ impl Glass {
         behind.SetRelativeSizeAdjustment(whole)?;
         behind.SetBrush(&backdrop(compositor)?)?;
 
-        // A light wash, a little stronger at the top and bottom, as if the
-        // pane were thicker at its edges.
-        let tint = compositor.CreateSpriteVisual()?;
-        tint.SetRelativeSizeAdjustment(whole)?;
-        tint.SetBrush(&downward(compositor, &[(0.0, 0.30), (0.45, 0.15), (1.0, 0.22)])?)?;
+        let wash = compositor.CreateSpriteVisual()?;
+        wash.SetRelativeSizeAdjustment(whole)?;
 
-        // Light caught by the rim: brightest along the top edge.
         let rim = compositor.CreateRoundedRectangleGeometry()?;
         let stroke = compositor.CreateSpriteShapeWithGeometry(&rim)?;
-        stroke.SetStrokeBrush(&downward(compositor, &[(0.0, 0.80), (0.5, 0.18), (1.0, 0.45)])?)?;
         let edge = compositor.CreateShapeVisual()?;
         edge.SetRelativeSizeAdjustment(whole)?;
         edge.Shapes()?.Append(&stroke)?;
 
         let children = root.Children()?;
         children.InsertAtTop(&behind)?;
-        children.InsertAtTop(&tint)?;
+        children.InsertAtTop(&wash)?;
         children.InsertAtTop(&edge)?;
-        Ok(Glass { root, outline, rim, stroke })
+        Ok(Glass { compositor: compositor.clone(), root, outline, rim, stroke, wash })
     }
 
+    /// The pane. Whoever places it sets its size, and the sizes of
+    /// `outline` and `rim`, which must follow it.
     pub fn visual(&self) -> &ContainerVisual {
         &self.root
     }
 
-    /// Gives the glass the dock's size and corners.
-    pub fn fit(&self, dock: &Dock, scale: f32) -> Result<()> {
-        let (width, height) = (dock.width as f32, dock.height as f32);
-        self.root.SetSize(Vector2 { X: width, Y: height })?;
-        self.outline.SetSize(Vector2 { X: width, Y: height })?;
-        self.outline.SetCornerRadius(Vector2 { X: dock.radius, Y: dock.radius })?;
+    /// The shape the pane is cut to; as large as the pane.
+    pub fn outline(&self) -> &CompositionRoundedRectangleGeometry {
+        &self.outline
+    }
 
+    /// The path of the bright rim; smaller than the pane by the returned
+    /// value of `shape` in each direction.
+    pub fn rim(&self) -> &CompositionRoundedRectangleGeometry {
+        &self.rim
+    }
+
+    /// Sets the corners and the rim's width, and returns that width.
+    pub fn shape(&self, radius: f32, scale: f32) -> Result<f32> {
+        self.outline.SetCornerRadius(Vector2 { X: radius, Y: radius })?;
         // The stroke is centred on its path, so the path sits half a stroke
         // inside the glass.
         let thickness = RIM * scale;
         let inset = thickness / 2.0;
         self.stroke.SetStrokeThickness(thickness)?;
         self.rim.SetOffset(Vector2 { X: inset, Y: inset })?;
-        self.rim.SetSize(Vector2 { X: width - thickness, Y: height - thickness })?;
-        self.rim.SetCornerRadius(Vector2 { X: dock.radius - inset, Y: dock.radius - inset })
+        self.rim.SetCornerRadius(Vector2 { X: radius - inset, Y: radius - inset })?;
+        Ok(thickness)
+    }
+
+    /// Colours the glass for the light or dark look; `amount` picks how
+    /// much of the screen behind shows through, 0 being the most.
+    pub fn look(&self, dark: bool, amount: usize) -> Result<()> {
+        let amount = amount.min(2);
+        let (shade, wash, rim) = match dark {
+            true => (0, &DARK_WASH[amount], &DARK_RIM),
+            false => (255, &LIGHT_WASH[amount], &LIGHT_RIM),
+        };
+        self.wash.SetBrush(&downward(&self.compositor, shade, wash)?)?;
+        self.stroke.SetStrokeBrush(&downward(&self.compositor, 255, rim)?)
     }
 }
 
-/// A brush that fades between whites of the given `(position, opacity)`
+/// A brush that fades between greys of one `shade` at the given opacities
 /// from the top of what it fills to the bottom.
-fn downward(compositor: &Compositor, stops: &[(f32, f32)]) -> Result<CompositionLinearGradientBrush> {
+fn downward(compositor: &Compositor, shade: u8, fade: &Fade) -> Result<CompositionLinearGradientBrush> {
     let brush = compositor.CreateLinearGradientBrush()?;
     brush.SetStartPoint(Vector2 { X: 0.5, Y: 0.0 })?;
     brush.SetEndPoint(Vector2 { X: 0.5, Y: 1.0 })?;
     let list = brush.ColorStops()?;
-    for &(position, opacity) in stops {
-        let white = Color { A: (opacity * 255.0) as u8, R: 255, G: 255, B: 255 };
-        list.Append(&compositor.CreateColorGradientStopWithOffsetAndColor(position, white)?)?;
+    for &(position, opacity) in fade {
+        let colour = Color { A: (opacity * 255.0) as u8, R: shade, G: shade, B: shade };
+        list.Append(&compositor.CreateColorGradientStopWithOffsetAndColor(position, colour)?)?;
     }
     Ok(brush)
 }

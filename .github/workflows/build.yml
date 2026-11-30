@@ -25,13 +25,13 @@ jobs:
           name: beautiful-taskbar
           path: target/release/beautiful-taskbar.exe
           if-no-files-found: error
-      # Starts the dock over a colourful window and keeps a picture of the
-      # screen, so every build shows that the dock runs and what it looks like.
-      - name: Screenshot
+      # Runs the dock on the build machine and keeps pictures of the screen,
+      # so every build shows that the dock works and what it looks like.
+      - name: Screenshots
         shell: pwsh
         run: .github/screenshot.ps1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: screenshot
-          path: dock.png
+          name: screenshots
+          path: shots

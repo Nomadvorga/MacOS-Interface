@@ -1,91 +1,215 @@
-//! The dock's window, its tray icon and its menu. The window holds no
-//! pixels of its own: the compositor shows the glass in it, and the program
-//! sleeps until Windows has something to tell it.
+//! The dock itself: its window, what is in it, and what the mouse does.
+//!
+//! The window holds no pixels of its own: the compositor shows the scene in
+//! it, and the program sleeps until Windows has something to tell it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::io::Write;
+use std::time::{Duration, Instant};
 
-use windows::core::{w, Interface, Result, BOOL};
+use windows::core::{w, Interface, Result, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    CreateRectRgn, GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::{
-    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+    CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, ABN_FULLSCREENAPP, ABN_POSCHANGED, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowPos,
-    TrackPopupMenu, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MA_NOACTIVATE, MF_STRING, MSG,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NULL,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, KillTimer,
+    LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterShellHookWindow, RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, TrackPopupMenu, HMENU, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MA_NOACTIVATE,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SW_HIDE,
+    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::UI::Composition::Compositor;
 
-use crate::glass::Glass;
-use crate::layout::{self, Area};
+use crate::apps::{self, Known};
+use crate::draw::Painter;
+use crate::layout::{self, Kind, Plan, Style};
+use crate::scene::{Art, Look, Piece, Scene};
+use crate::settings::{self, Settings, GLASS, MAGNIFY, SIZES};
+use crate::taskbar;
 
-const WM_TRAY: u32 = WM_APP + 1;
-const TRAY_ID: u32 = 1;
-const CMD_QUIT: usize = 1;
+const CLASS: PCWSTR = w!("BeautifulTaskbar");
 const ERROR_FILE: &str = "beautiful-taskbar-error.txt";
+const WM_TRAY: u32 = WM_APP + 1;
+/// Windows' notices to the dock as a bar at the screen edge.
+const WM_BAR: u32 = WM_APP + 2;
+const TRAY_ID: u32 = 1;
+/// Sent when the pointer leaves the window, once asked for.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
-/// Until the dock lists real apps it is as wide as this many icons.
-const ICONS: usize = 8;
+/// Looks again at which apps are open, a moment after something changed.
+const TIMER_LOOK: usize = 1;
+/// Gives up the part of the window above the dock once it has settled.
+const TIMER_SETTLE: usize = 2;
+/// Slides the dock away when it is set to hide.
+const TIMER_TUCK: usize = 3;
+/// Removes icons that have finished shrinking away.
+const TIMER_CLEAR: usize = 4;
+
+const LOOK_AFTER: u32 = 150;
+const SETTLE_AFTER: u32 = 320;
+const TUCK_AFTER: u32 = 700;
+const CLEAR_AFTER: u32 = 400;
+/// How long an icon may jump while its app has not opened a window.
+const LONGEST_START: Duration = Duration::from_secs(9);
+
+const CMD_OPEN: usize = 1;
+const CMD_KEEP: usize = 2;
+const CMD_CLOSE: usize = 3;
+const CMD_EMPTY: usize = 4;
+const CMD_HIDING: usize = 10;
+const CMD_REPLACE: usize = 11;
+const CMD_AUTOSTART: usize = 12;
+const CMD_QUIT: usize = 13;
+const CMD_SIZE: usize = 100;
+const CMD_MAGNIFY: usize = 200;
+const CMD_GLASS: usize = 300;
+
+const START_KEY: &str = "start";
+const DIVIDER_KEY: &str = "divider";
+const BIN_KEY: &str = "bin";
+
+#[derive(Clone, Copy, PartialEq)]
+enum What {
+    Start,
+    App,
+    Divider,
+    Bin,
+}
+
+struct Item {
+    /// What its open windows are recognised by; also names it in the scene.
+    key: String,
+    /// What the shell opens to start it.
+    id: String,
+    what: What,
+    name: String,
+    pinned: bool,
+    /// Front-most first.
+    windows: Vec<HWND>,
+}
+
+/// Things to do once the dock's state is no longer borrowed, because they
+/// let Windows call back into this window.
+enum Then {
+    Menu(HMENU),
+    Open(String),
+    Forward(HWND),
+    Minimize(HWND),
+    Close(Vec<HWND>),
+    StartMenu,
+    EmptyBin,
+    Visible(bool),
+    Quit,
+}
+
+struct Dock {
+    hwnd: HWND,
+    settings: Settings,
+    scene: Scene,
+    plan: Plan,
+    items: Vec<Item>,
+    /// Kept apps: what starts each and what its windows are recognised by.
+    pins: Vec<(String, Option<String>)>,
+    /// Open apps that are not kept, in the order they appeared.
+    guests: Vec<String>,
+    known: Known,
+    names: HashMap<String, String>,
+    /// Apps that were clicked and have not opened a window yet.
+    starting: Vec<(String, Instant)>,
+    dark: bool,
+    scale: f32,
+    screen: RECT,
+    free: RECT,
+    /// The strip of screen kept free for the dock.
+    kept: Option<RECT>,
+    /// The pointer is on the dock.
+    inside: bool,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    /// The dock has slid off the screen.
+    tucked: bool,
+    menu_open: bool,
+    /// The item the open menu is about.
+    menu_for: Option<String>,
+    shell_changed: u32,
+    shell_restarted: u32,
+}
 
 thread_local! {
-    static GLASS: RefCell<Option<Glass>> = const { RefCell::new(None) };
-    /// The message Explorer sends when it starts again and has lost our
-    /// tray icon.
+    static DOCK: RefCell<Option<Dock>> = const { RefCell::new(None) };
+    static SHELL_CHANGED: Cell<u32> = const { Cell::new(0) };
     static SHELL_RESTARTED: Cell<u32> = const { Cell::new(0) };
 }
 
 pub fn run() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let arguments: Vec<String> = std::env::args().collect();
+        if arguments.iter().any(|argument| argument == "--quit") {
+            if let Ok(running) = FindWindowW(CLASS, None) {
+                let _ = PostMessageW(Some(running), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return Ok(());
+        }
         // One dock per desktop. The handle is kept until the process ends,
         // which releases the name.
         let _running = CreateMutexW(None, false, w!("Local\\BeautifulTaskbarRunning"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(());
         }
+        // Whatever goes wrong, the user must not be left without a taskbar.
+        std::panic::set_hook(Box::new(|panic| {
+            note(&panic.to_string());
+            taskbar::show();
+        }));
 
         // The compositor needs a dispatcher queue on its thread.
         let _queue = CreateDispatcherQueueController(DispatcherQueueOptions {
             dwSize: size_of::<DispatcherQueueOptions>() as u32,
             threadType: DQTYPE_THREAD_CURRENT,
-            apartmentType: DQTAT_COM_NONE,
+            apartmentType: DQTAT_COM_STA,
         })?;
 
         let instance = GetModuleHandleW(None)?;
-        let class_name = w!("BeautifulTaskbar");
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: class_name,
+            lpszClassName: CLASS,
             ..Default::default()
         };
         RegisterClassW(&class);
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            class_name,
+            CLASS,
             w!("Beautiful Taskbar"),
             WS_POPUP,
             0,
@@ -103,19 +227,69 @@ pub fn run() -> Result<()> {
         let target = compositor
             .cast::<ICompositorDesktopInterop>()?
             .CreateDesktopWindowTarget(hwnd, false)?;
-        let glass = Glass::new(&compositor)?;
-        target.SetRoot(glass.visual())?;
-        GLASS.set(Some(glass));
+        let software = arguments.iter().any(|argument| argument == "--software");
+        let painter = Painter::new(&compositor, software)?;
 
-        place(hwnd);
-        SHELL_RESTARTED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+        let settings = Settings::load();
+        let dark = !settings::light_theme();
+        let look = Look { dark, glass: settings.glass, scale: 1.0, magnify: MAGNIFY[settings.magnify].1 };
+        let scene = Scene::new(&compositor, painter, look)?;
+        target.SetRoot(scene.visual())?;
+
+        let shell_changed = RegisterWindowMessageW(w!("SHELLHOOK"));
+        let shell_restarted = RegisterWindowMessageW(w!("TaskbarCreated"));
+        SHELL_CHANGED.set(shell_changed);
+        SHELL_RESTARTED.set(shell_restarted);
+
+        let mut dock = Dock {
+            hwnd,
+            settings,
+            scene,
+            plan: layout::plan(0.0, Style { icon: 52.0, magnify: 1.0, scale: 1.0 }, &[]),
+            items: Vec::new(),
+            pins: Vec::new(),
+            guests: Vec::new(),
+            known: Known::new(),
+            names: HashMap::new(),
+            starting: Vec::new(),
+            dark,
+            scale: 1.0,
+            screen: RECT::default(),
+            free: RECT::default(),
+            kept: None,
+            inside: false,
+            hovered: None,
+            pressed: None,
+            tucked: false,
+            menu_open: false,
+            menu_for: None,
+            shell_changed,
+            shell_restarted,
+        };
+        dock.load_pins();
+        taskbar::join(hwnd, WM_BAR);
+        if dock.settings.replace {
+            taskbar::hide();
+        } else if settings::taskbar_state().is_some() {
+            // Left hidden by a dock that did not get to put it back.
+            taskbar::show();
+        }
+        dock.measure();
+        tried(dock.scene.restyle(dock.style()));
+        dock.look(false);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if dock.settings.hiding {
+            SetTimer(Some(hwnd), TIMER_TUCK, TUCK_AFTER, None);
+        }
+        DOCK.set(Some(dock));
+
+        let _ = RegisterShellHookWindow(hwnd);
         add_tray_icon(hwnd);
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             DispatchMessageW(&message);
         }
-        GLASS.set(None);
     }
     Ok(())
 }
@@ -123,8 +297,22 @@ pub fn run() -> Result<()> {
 /// Leaves the reason the dock could not start in a text file next to the
 /// program, which has no console to print to.
 pub fn report_error(error: &windows::core::Error) {
-    if let Ok(program) = std::env::current_exe() {
-        let _ = std::fs::write(program.with_file_name(ERROR_FILE), format!("{error:?}\n"));
+    note(&format!("{error:?}"));
+    unsafe { taskbar::show() };
+}
+
+fn note(text: &str) {
+    let Ok(program) = std::env::current_exe() else { return };
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(program.with_file_name(ERROR_FILE));
+    if let Ok(mut file) = file {
+        let _ = writeln!(file, "{text}");
+    }
+}
+
+/// Keeps going after something in the scene failed, but leaves a note.
+fn tried(done: Result<()>) {
+    if let Err(error) = done {
+        note(&format!("{error:?}"));
     }
 }
 
@@ -169,35 +357,544 @@ unsafe fn show_what_is_behind(hwnd: HWND) {
     let _ = SetWindowCompositionAttribute(hwnd, &attribute);
 }
 
-/// Puts the dock at the bottom of the main screen's free area and sizes the
-/// glass to match.
-unsafe fn place(hwnd: HWND) {
-    let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-        return;
-    }
-    let (mut dpi, mut dpi_down) = (96, 96);
-    let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_down);
-    let scale = dpi as f32 / 96.0;
-
-    let free = info.rcWork;
-    let area = Area { left: free.left, top: free.top, right: free.right, bottom: free.bottom };
-    let dock = layout::dock(area, scale, ICONS);
-    GLASS.with_borrow(|glass| {
-        if let Some(glass) = glass {
-            let _ = glass.fit(&dock, scale);
+impl Dock {
+    /// Reads what the user keeps in the dock, starting from the taskbar's
+    /// pinned apps the first time.
+    unsafe fn load_pins(&mut self) {
+        let ids = match &self.settings.pins {
+            Some(pins) => pins.clone(),
+            None => {
+                let mut pins = apps::taskbar_pins();
+                let explorer = apps::explorer_program();
+                let has_explorer = pins.iter().any(|pin| apps::key(pin).is_some_and(|key| key == explorer.to_lowercase()));
+                if !has_explorer {
+                    pins.insert(0, explorer);
+                }
+                pins
+            }
+        };
+        self.pins.clear();
+        for id in ids {
+            let key = apps::key(&id);
+            let twice = key.is_some() && self.pins.iter().any(|(_, other)| *other == key);
+            if !twice {
+                self.pins.push((id, key));
+            }
         }
-    });
-    let _ = SetWindowPos(
-        hwnd,
-        Some(HWND_TOPMOST),
-        dock.x,
-        dock.y,
-        dock.width,
-        dock.height,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-    );
+        self.save_pins();
+    }
+
+    fn save_pins(&mut self) {
+        self.settings.pins = Some(self.pins.iter().map(|(id, _)| id.clone()).collect());
+        self.settings.save();
+    }
+
+    unsafe fn name(&mut self, id: &str) -> String {
+        if let Some(name) = self.names.get(id) {
+            return name.clone();
+        }
+        let name = apps::name(id);
+        self.names.insert(id.to_string(), name.clone());
+        name
+    }
+
+    /// Looks at the main screen. Returns whether its size or scale changed.
+    unsafe fn measure(&mut self) -> bool {
+        let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let (mut dpi, mut dpi_down) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_down);
+        let scale = dpi as f32 / 96.0;
+        let changed = scale != self.scale || info.rcMonitor != self.screen;
+        self.scale = scale;
+        self.screen = info.rcMonitor;
+        self.free = info.rcWork;
+        changed
+    }
+
+    fn style(&self) -> Look {
+        Look {
+            dark: self.dark,
+            glass: self.settings.glass,
+            scale: self.scale,
+            magnify: MAGNIFY[self.settings.magnify].1,
+        }
+    }
+
+    /// Finds out which apps are open and shows the dock accordingly.
+    unsafe fn look(&mut self, animate: bool) {
+        let open = apps::open(self.hwnd, &mut self.known);
+        let kept = |key: &str| self.pins.iter().any(|(_, pin)| pin.as_deref() == Some(key));
+        self.guests.retain(|guest| !kept(guest) && open.iter().any(|app| &app.key == guest));
+        for app in &open {
+            if !kept(&app.key) && !self.guests.contains(&app.key) {
+                self.guests.push(app.key.clone());
+            }
+        }
+
+        let special = |key: &str, what: What, name: &str| Item {
+            key: key.to_string(),
+            id: String::new(),
+            what,
+            name: name.to_string(),
+            pinned: true,
+            windows: Vec::new(),
+        };
+        let mut items = vec![special(START_KEY, What::Start, "Start")];
+        for (id, key) in self.pins.clone() {
+            let windows = key
+                .as_ref()
+                .and_then(|key| open.iter().find(|app| &app.key == key))
+                .map(|app| app.windows.clone())
+                .unwrap_or_default();
+            let name = self.name(&id);
+            items.push(Item { key: key.unwrap_or_else(|| id.to_lowercase()), id, what: What::App, name, pinned: true, windows });
+        }
+        for guest in self.guests.clone() {
+            let Some(app) = open.iter().find(|app| app.key == guest) else { continue };
+            let name = self.name(&app.id);
+            items.push(Item {
+                key: guest,
+                id: app.id.clone(),
+                what: What::App,
+                name,
+                pinned: false,
+                windows: app.windows.clone(),
+            });
+        }
+        items.push(special(DIVIDER_KEY, What::Divider, ""));
+        items.push(Item { id: apps::BIN.to_string(), ..special(BIN_KEY, What::Bin, "Recycle Bin") });
+
+        let same = items.len() == self.items.len()
+            && items.iter().zip(&self.items).all(|(new, old)| new.key == old.key);
+        self.items = items;
+        if same {
+            for (index, item) in self.items.iter().enumerate() {
+                tried(self.scene.running(index, !item.windows.is_empty()));
+            }
+        } else {
+            self.arrange(animate);
+        }
+
+        // An app that has opened a window has started.
+        let items = &self.items;
+        let scene = &self.scene;
+        self.starting.retain(|(key, since)| {
+            let started = items.iter().find(|item| &item.key == key).is_none_or(|item| !item.windows.is_empty());
+            let waiting = !started && since.elapsed() < LONGEST_START;
+            if !waiting {
+                tried(scene.jump(key, false));
+            }
+            waiting
+        });
+    }
+
+    /// Lays the items out, shows them and puts the window in its place.
+    unsafe fn arrange(&mut self, animate: bool) {
+        let kinds: Vec<Kind> = self
+            .items
+            .iter()
+            .map(|item| if item.what == What::Divider { Kind::Divider } else { Kind::Icon })
+            .collect();
+        let style = Style {
+            icon: SIZES[self.settings.size].1,
+            magnify: MAGNIFY[self.settings.magnify].1,
+            scale: self.scale,
+        };
+        let width = (self.screen.right - self.screen.left) as f32;
+        self.plan = layout::plan(width, style, &kinds);
+
+        let pieces: Vec<Piece> = self
+            .items
+            .iter()
+            .map(|item| Piece {
+                key: &item.key,
+                art: match item.what {
+                    What::Start => Art::Start,
+                    What::Divider => Art::Divider,
+                    What::App | What::Bin => Art::Shell(&item.id),
+                },
+                name: &item.name,
+                running: !item.windows.is_empty(),
+            })
+            .collect();
+        tried(self.scene.show(&pieces, &self.plan, animate));
+        if animate {
+            SetTimer(Some(self.hwnd), TIMER_CLEAR, CLEAR_AFTER, None);
+        }
+        self.hovered = None;
+        self.pressed = None;
+        self.stand();
+    }
+
+    /// Puts the window along the bottom of the screen and keeps other
+    /// windows off the dock's strip, unless the dock hides itself.
+    unsafe fn stand(&mut self) {
+        let tall = self.plan.height as i32;
+        let bottom = if self.settings.hiding {
+            if self.kept.take().is_some() {
+                // Leaving and joining again is how a bar gives up its strip.
+                taskbar::leave(self.hwnd);
+                taskbar::join(self.hwnd, WM_BAR);
+            }
+            if self.settings.replace { self.screen.bottom } else { self.free.bottom }
+        } else {
+            let wanted = RECT { top: self.screen.bottom - self.plan.strip(), ..self.screen };
+            let strip = taskbar::offer(self.hwnd, wanted);
+            if self.kept != Some(strip) {
+                self.kept = Some(strip);
+                taskbar::keep(self.hwnd, strip);
+            }
+            strip.bottom
+        };
+        let _ = SetWindowPos(
+            self.hwnd,
+            Some(HWND_TOPMOST),
+            self.screen.left,
+            bottom - tall,
+            self.screen.right - self.screen.left,
+            tall,
+            SWP_NOACTIVATE,
+        );
+        self.shape();
+    }
+
+    /// Limits the window to the part that should take clicks right now, so
+    /// that the rest of its area belongs to the windows behind it.
+    unsafe fn shape(&self) {
+        let busy = self.inside || !self.starting.is_empty();
+        let part = if self.tucked {
+            // A line along the screen edge that brings the dock back.
+            let line = (2.0 * self.scale).ceil() as i32;
+            Some((0, self.plan.height as i32 - line, self.plan.width as i32, self.plan.height as i32))
+        } else if busy {
+            None
+        } else {
+            Some(self.plan.rest())
+        };
+        let region = part.map(|(left, top, right, bottom)| CreateRectRgn(left, top, right, bottom));
+        SetWindowRgn(self.hwnd, region, true);
+    }
+
+    unsafe fn pointer(&mut self, x: f32, y: f32) {
+        if self.tucked {
+            self.tucked = false;
+            tried(self.scene.tuck(false));
+            self.shape();
+            SetTimer(Some(self.hwnd), TIMER_TUCK, TUCK_AFTER * 2, None);
+        }
+        if !self.plan.holds(x, y) {
+            if self.inside {
+                self.leave();
+            }
+            return;
+        }
+        if !self.inside {
+            self.inside = true;
+            let _ = KillTimer(Some(self.hwnd), TIMER_SETTLE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_TUCK);
+            self.shape();
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut track);
+            tried(self.scene.pointer(x));
+            tried(self.scene.swell(true));
+        }
+        tried(self.scene.pointer(x));
+        let hovered = self.plan.hit(x);
+        if hovered != self.hovered {
+            self.hovered = hovered;
+            tried(self.scene.name(hovered));
+        }
+    }
+
+    unsafe fn leave(&mut self) {
+        self.inside = false;
+        self.hovered = None;
+        if let Some(pressed) = self.pressed.take() {
+            tried(self.scene.press(pressed, false));
+        }
+        tried(self.scene.name(None));
+        tried(self.scene.swell(false));
+        SetTimer(Some(self.hwnd), TIMER_SETTLE, SETTLE_AFTER, None);
+        if self.settings.hiding {
+            SetTimer(Some(self.hwnd), TIMER_TUCK, TUCK_AFTER, None);
+        }
+    }
+
+    unsafe fn click(&mut self, index: usize) -> Option<Then> {
+        let item = self.items.get(index)?;
+        match item.what {
+            What::Start => Some(Then::StartMenu),
+            What::Divider => None,
+            What::Bin => Some(Then::Open(item.id.clone())),
+            What::App if item.windows.is_empty() => self.open(index),
+            What::App => {
+                let front = GetForegroundWindow();
+                Some(match item.windows.iter().position(|&window| window == front) {
+                    // Already in front: go on to its next window, or put its
+                    // only window away.
+                    Some(_) if item.windows.len() > 1 => Then::Forward(*item.windows.last()?),
+                    Some(_) => Then::Minimize(front),
+                    None => Then::Forward(item.windows[0]),
+                })
+            }
+        }
+    }
+
+    /// Starts an app; its icon jumps until it has a window.
+    unsafe fn open(&mut self, index: usize) -> Option<Then> {
+        let item = self.items.get(index)?;
+        if item.windows.is_empty() && !self.starting.iter().any(|(key, _)| key == &item.key) {
+            self.starting.push((item.key.clone(), Instant::now()));
+            tried(self.scene.jump(&item.key, true));
+            self.shape();
+            SetTimer(Some(self.hwnd), TIMER_LOOK, 1000, None);
+        }
+        Some(Then::Open(item.id.clone()))
+    }
+
+    unsafe fn menu(&mut self, index: Option<usize>) -> HMENU {
+        let add = |menu: HMENU, flags, command: usize, text: &str| {
+            let _ = AppendMenuW(menu, flags, command, &HSTRING::from(text));
+        };
+        let line = |menu: HMENU| {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        };
+        let tick = |on: bool| if on { MF_CHECKED } else { MF_STRING };
+        let choices = |menu: HMENU, title: &str, first: usize, names: &[&str], chosen: usize| {
+            let Ok(list) = CreatePopupMenu() else { return };
+            for (index, name) in names.iter().enumerate() {
+                add(list, tick(index == chosen), first + index, name);
+            }
+            add(menu, MF_POPUP, list.0 as usize, title);
+        };
+
+        let menu = CreatePopupMenu().unwrap_or_default();
+        let item = index.and_then(|index| self.items.get(index));
+        self.menu_for = item.map(|item| item.key.clone());
+        self.menu_open = true;
+        match item.map(|item| item.what) {
+            Some(What::App) => {
+                let item = item.unwrap();
+                add(menu, MF_GRAYED, 0, &item.name);
+                line(menu);
+                add(menu, MF_STRING, CMD_OPEN, if item.windows.is_empty() { "Open" } else { "New Window" });
+                add(menu, tick(item.pinned), CMD_KEEP, "Keep in Dock");
+                match item.windows.len() {
+                    0 => {}
+                    1 => add(menu, MF_STRING, CMD_CLOSE, "Close Window"),
+                    _ => add(menu, MF_STRING, CMD_CLOSE, "Close All Windows"),
+                }
+                line(menu);
+            }
+            Some(What::Bin) => {
+                add(menu, MF_STRING, CMD_OPEN, "Open");
+                add(menu, MF_STRING, CMD_EMPTY, "Empty Recycle Bin");
+                line(menu);
+            }
+            Some(What::Start) => {
+                add(menu, MF_STRING, CMD_OPEN, "Open Start");
+                line(menu);
+            }
+            _ => {}
+        }
+
+        add(menu, MF_STRING, CMD_HIDING, if self.settings.hiding { "Turn Hiding Off" } else { "Turn Hiding On" });
+        let names = |list: &[(&'static str, f32)]| list.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        choices(menu, "Magnification", CMD_MAGNIFY, &names(&MAGNIFY), self.settings.magnify);
+        choices(menu, "Size", CMD_SIZE, &names(&SIZES), self.settings.size);
+        choices(menu, "Glass", CMD_GLASS, &GLASS, self.settings.glass);
+        line(menu);
+        add(menu, tick(self.settings.replace), CMD_REPLACE, "Hide the Windows Taskbar");
+        add(menu, tick(settings::autostart()), CMD_AUTOSTART, "Start with Windows");
+        line(menu);
+        add(menu, MF_STRING, CMD_QUIT, "Quit Beautiful Taskbar");
+        menu
+    }
+
+    /// Does what was chosen from the menu.
+    unsafe fn command(&mut self, command: usize) -> Option<Then> {
+        self.menu_open = false;
+        let index = self.menu_for.take().and_then(|key| self.items.iter().position(|item| item.key == key));
+        match command {
+            CMD_OPEN => match self.items.get(index?)?.what {
+                What::Start => return Some(Then::StartMenu),
+                What::Bin => return Some(Then::Open(apps::BIN.to_string())),
+                _ => return self.open(index?),
+            },
+            CMD_KEEP => {
+                let item = self.items.get(index?)?;
+                match item.pinned {
+                    true => self.pins.retain(|(id, _)| id != &item.id),
+                    false => self.pins.push((item.id.clone(), Some(item.key.clone()))),
+                }
+                self.save_pins();
+                self.look(true);
+            }
+            CMD_CLOSE => return Some(Then::Close(self.items.get(index?)?.windows.clone())),
+            CMD_EMPTY => return Some(Then::EmptyBin),
+            CMD_HIDING => {
+                self.settings.hiding = !self.settings.hiding;
+                self.settings.save();
+                let _ = KillTimer(Some(self.hwnd), TIMER_TUCK);
+                if self.settings.hiding {
+                    SetTimer(Some(self.hwnd), TIMER_TUCK, TUCK_AFTER, None);
+                } else if self.tucked {
+                    self.tucked = false;
+                    tried(self.scene.tuck(false));
+                }
+                self.stand();
+            }
+            CMD_REPLACE => {
+                self.settings.replace = !self.settings.replace;
+                self.settings.save();
+                match self.settings.replace {
+                    true => taskbar::hide(),
+                    false => taskbar::show(),
+                }
+                self.measure();
+                self.stand();
+            }
+            CMD_AUTOSTART => settings::set_autostart(!settings::autostart()),
+            CMD_QUIT => return Some(Then::Quit),
+            _ => {
+                if (CMD_SIZE..CMD_SIZE + SIZES.len()).contains(&command) {
+                    self.settings.size = command - CMD_SIZE;
+                } else if (CMD_MAGNIFY..CMD_MAGNIFY + MAGNIFY.len()).contains(&command) {
+                    self.settings.magnify = command - CMD_MAGNIFY;
+                } else if (CMD_GLASS..CMD_GLASS + GLASS.len()).contains(&command) {
+                    self.settings.glass = command - CMD_GLASS;
+                } else {
+                    return None;
+                }
+                self.settings.save();
+                self.restyle();
+            }
+        }
+        None
+    }
+
+    /// Builds the scene anew after a change to how it looks.
+    unsafe fn restyle(&mut self) {
+        tried(self.scene.restyle(self.style()));
+        self.arrange(false);
+    }
+
+    unsafe fn handle(&mut self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Then> {
+        let x = (lparam.0 & 0xffff) as i16 as f32;
+        let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+        match message {
+            WM_MOUSEMOVE => self.pointer(x, y),
+            WM_MOUSELEAVE => {
+                if self.inside {
+                    self.leave();
+                }
+            }
+            WM_LBUTTONDOWN => {
+                self.pointer(x, y);
+                self.pressed = self.hovered;
+                if let Some(pressed) = self.pressed {
+                    tried(self.scene.press(pressed, true));
+                }
+            }
+            WM_LBUTTONUP => {
+                if let Some(pressed) = self.pressed.take() {
+                    tried(self.scene.press(pressed, false));
+                    if self.hovered == Some(pressed) {
+                        return self.click(pressed);
+                    }
+                }
+            }
+            WM_RBUTTONUP => {
+                self.pointer(x, y);
+                return Some(Then::Menu(self.menu(self.hovered)));
+            }
+            WM_TRAY => {
+                let event = lparam.0 as u32;
+                if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
+                    return Some(Then::Menu(self.menu(None)));
+                }
+            }
+            WM_BAR => match wparam.0 as u32 {
+                // A game or film has taken the whole screen: step aside.
+                ABN_FULLSCREENAPP => return Some(Then::Visible(lparam.0 == 0)),
+                ABN_POSCHANGED => self.stand(),
+                _ => {}
+            },
+            WM_TIMER => {
+                let _ = KillTimer(Some(self.hwnd), wparam.0);
+                match wparam.0 {
+                    TIMER_LOOK => {
+                        self.look(true);
+                        if !self.starting.is_empty() {
+                            SetTimer(Some(self.hwnd), TIMER_LOOK, 1000, None);
+                        } else if !self.inside {
+                            self.shape();
+                        }
+                    }
+                    TIMER_SETTLE => self.shape(),
+                    TIMER_TUCK => {
+                        if self.settings.hiding && !self.inside && !self.menu_open && !self.tucked {
+                            self.tucked = true;
+                            tried(self.scene.tuck(true));
+                            SetTimer(Some(self.hwnd), TIMER_SETTLE, SETTLE_AFTER, None);
+                        }
+                    }
+                    TIMER_CLEAR => tried(self.scene.clear_away()),
+                    _ => {}
+                }
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
+                let dark = !settings::light_theme();
+                let recoloured = dark != self.dark;
+                self.dark = dark;
+                let free = self.free;
+                let resized = self.measure();
+                if recoloured || resized {
+                    self.restyle();
+                } else if free != self.free {
+                    self.stand();
+                }
+            }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 && self.settings.replace {
+                    taskbar::show();
+                }
+            }
+            _ if message == self.shell_changed => {
+                SetTimer(Some(self.hwnd), TIMER_LOOK, LOOK_AFTER, None);
+            }
+            _ if message == self.shell_restarted => {
+                // Explorer started again: it has a new taskbar and has
+                // forgotten both the tray icon and the dock's strip.
+                add_tray_icon(self.hwnd);
+                taskbar::join(self.hwnd, WM_BAR);
+                self.kept = None;
+                if self.settings.replace {
+                    taskbar::hide();
+                }
+                self.stand();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    unsafe fn shut_down(&mut self) {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &tray_icon(self.hwnd));
+        taskbar::leave(self.hwnd);
+        if self.settings.replace {
+            taskbar::show();
+        }
+    }
 }
 
 fn tray_icon(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -220,29 +917,48 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_ADD, &data);
 }
 
-unsafe fn show_menu(hwnd: HWND) {
-    let Ok(menu) = CreatePopupMenu() else { return };
-    let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit Beautiful Taskbar"));
+/// Runs `work` on the dock unless it is already in use further up the call
+/// stack, which happens when Windows calls this window from inside a call
+/// the dock made.
+fn with_dock<T>(work: impl FnOnce(&mut Dock) -> T) -> Option<T> {
+    DOCK.with(|dock| dock.try_borrow_mut().ok().and_then(|mut dock| dock.as_mut().map(work)))
+}
 
-    let mut cursor = POINT::default();
-    let _ = GetCursorPos(&mut cursor);
-    // Without this the menu does not close when the user clicks elsewhere.
-    let _ = SetForegroundWindow(hwnd);
-    let command = TrackPopupMenu(
-        menu,
-        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-        cursor.x,
-        cursor.y,
-        None,
-        hwnd,
-        None,
-    );
-    let _ = DestroyMenu(menu);
-    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-
-    if command.0 as usize == CMD_QUIT {
-        let _ = DestroyWindow(hwnd);
+unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
+    match then {
+        Then::Menu(menu) => {
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            // Without this the menu does not close when the user clicks
+            // elsewhere.
+            let _ = SetForegroundWindow(hwnd);
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN,
+                cursor.x,
+                cursor.y,
+                None,
+                hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            return with_dock(|dock| dock.command(command.0 as usize)).flatten();
+        }
+        Then::Open(id) => apps::start(&id),
+        Then::Forward(window) => apps::bring_forward(window),
+        Then::Minimize(window) => apps::minimize(window),
+        Then::Close(windows) => windows.into_iter().for_each(|window| apps::close(window)),
+        Then::StartMenu => apps::open_start_menu(),
+        Then::EmptyBin => apps::empty_bin(hwnd),
+        Then::Visible(visible) => {
+            let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
+        Then::Quit => {
+            let _ = DestroyWindow(hwnd);
+        }
     }
+    None
 }
 
 unsafe extern "system" fn window_proc(
@@ -252,32 +968,32 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        WM_TRAY => {
-            let event = lparam.0 as u32;
-            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-                show_menu(hwnd);
-            }
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            show_menu(hwnd);
-            LRESULT(0)
-        }
         // A click on the dock must not take the keyboard from the app in use.
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
-            place(hwnd);
-            LRESULT(0)
-        }
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_DESTROY => {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &tray_icon(hwnd));
+            with_dock(|dock| dock.shut_down());
             PostQuitMessage(0);
-            LRESULT(0)
+            return LRESULT(0);
         }
-        _ if message == SHELL_RESTARTED.get() && message != 0 => {
-            add_tray_icon(hwnd);
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_TRAY
+        | WM_BAR | WM_TIMER | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE
+        | WM_ENDSESSION => {}
+        _ if message != 0 && (message == SHELL_CHANGED.get() || message == SHELL_RESTARTED.get()) => {}
+        _ => return DefWindowProcW(hwnd, message, wparam, lparam),
     }
+
+    let ready = DOCK.with(|dock| dock.try_borrow().map(|dock| dock.is_some()));
+    let mut then = match ready {
+        Ok(true) => with_dock(|dock| dock.handle(message, wparam, lparam)).flatten(),
+        Ok(false) => None,
+        // The dock is in the middle of something; take this up afterwards.
+        Err(_) => {
+            let _ = PostMessageW(Some(hwnd), message, wparam, lparam);
+            None
+        }
+    };
+    while let Some(step) = then {
+        then = carry_out(hwnd, step);
+    }
+    LRESULT(0)
 }

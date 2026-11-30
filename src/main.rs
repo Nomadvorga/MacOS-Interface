@@ -2,10 +2,20 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 #[cfg(windows)]
+mod apps;
+#[cfg(windows)]
 mod dock;
+#[cfg(windows)]
+mod draw;
 #[cfg(windows)]
 mod glass;
 mod layout;
+#[cfg(windows)]
+mod scene;
+#[cfg(windows)]
+mod settings;
+#[cfg(windows)]
+mod taskbar;
 
 fn main() {
     #[cfg(windows)]
