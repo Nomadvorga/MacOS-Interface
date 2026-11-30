@@ -16,6 +16,18 @@ for ($y = 0; $y -lt $screen.Height; $y += 34) {
     $paint.DrawString('Beautiful Taskbar 0123456789 the quick brown fox jumps over the lazy dog', $font, [System.Drawing.Brushes]::Black, 10, $y)
 }
 
+# The glass needs Windows' transparency effects, which a build machine may
+# have switched off.
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+if (-not (Test-Path $key)) { New-Item $key -Force | Out-Null }
+Write-Output "Windows $([Environment]::OSVersion.Version), graphics: $((Get-CimInstance Win32_VideoController).Name -join ', ')"
+Write-Output "transparency effects were: $((Get-ItemProperty $key).EnableTransparency)"
+Set-ItemProperty $key EnableTransparency 1 -Type DWord
+Add-Type -Namespace Native -Name User -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr wide, string text, uint flags, uint wait, out UIntPtr result);'
+$result = [UIntPtr]::Zero
+[Native.User]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, 'ImmersiveColorSet', 2, 2000, [ref]$result) | Out-Null
+Start-Sleep -Seconds 1
+
 $behind = New-Object System.Windows.Forms.Form
 $behind.FormBorderStyle = 'None'
 $behind.StartPosition = 'Manual'
