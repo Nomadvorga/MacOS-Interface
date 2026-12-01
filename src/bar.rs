@@ -34,14 +34,14 @@ use crate::glass::Glass;
 use crate::taskbar;
 use crate::tray::Shown;
 
-const CLASS: PCWSTR = w!("BeautifulTaskbarMenuBar");
+const CLASS: PCWSTR = w!("MacOSInterfaceMenuBar");
 /// Windows' notices to the menu bar as a bar at the screen edge.
 const WM_BAR: u32 = WM_APP + 1;
 const TIMER_MINUTE: usize = 1;
 /// Left on the window for other programs: how far from the left the
 /// keyboard's language is shown, and its two letters as two numbers.
-const LANGUAGE_AT: PCWSTR = w!("BeautifulTaskbar.LanguageAt");
-const LANGUAGE_IS: PCWSTR = w!("BeautifulTaskbar.Language");
+const LANGUAGE_AT: PCWSTR = w!("MacOSInterface.LanguageAt");
+const LANGUAGE_IS: PCWSTR = w!("MacOSInterface.Language");
 
 // Sizes at 100% display scale.
 const HEIGHT: f32 = 30.0;

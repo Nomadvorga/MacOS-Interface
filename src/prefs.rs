@@ -47,6 +47,8 @@ pub const TRAY: usize = 4;
 pub const REPLACE: usize = 5;
 pub const AUTOSTART: usize = 6;
 pub const PREVIEWS: usize = 7;
+pub const MOTION: usize = 8;
+pub const GENIE: usize = 9;
 
 /// The sliders, by their place in `Values::sliders`.
 pub const SIZE: usize = 0;
@@ -57,7 +59,7 @@ pub const GLASS: usize = 2;
 pub struct Values {
     /// Each from 0 to 1.
     pub sliders: [f32; 3],
-    pub switches: [bool; 8],
+    pub switches: [bool; 10],
 }
 
 pub enum Change {
@@ -84,6 +86,8 @@ const GROUPS: [&[Row]; 4] = [
         Row::Switch("Animate opening applications", BOUNCE),
         Row::Switch("Show indicators for open applications", DOTS),
         Row::Switch("Show window previews when pointing at an application", PREVIEWS),
+        Row::Switch("Animate windows opening, minimizing and zooming", MOTION),
+        Row::Switch("Minimize windows using the genie effect", GENIE),
     ],
     &[
         Row::Switch("Show the menu bar", BAR),
@@ -110,7 +114,7 @@ const KNOB: f32 = 9.0;
 const SWITCH_WIDE: f32 = 38.0;
 const SWITCH_TALL: f32 = 22.0;
 
-const CLASS: PCWSTR = w!("BeautifulTaskbarSettings");
+const CLASS: PCWSTR = w!("MacOSInterfaceSettings");
 
 struct Colours {
     back: D2D1_COLOR_F,

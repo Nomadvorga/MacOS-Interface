@@ -5,13 +5,18 @@ use std::ffi::c_void;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_MULTI_SZ,
-    REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ,
+    RegCloseKey, RegCopyTreeW, RegCreateKeyW, RegDeleteKeyValueW, RegGetValueW, RegOpenKeyW,
+    RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, REG_DWORD, REG_MULTI_SZ, REG_SZ, RRF_RT_REG_DWORD,
+    RRF_RT_REG_MULTI_SZ,
 };
 
-const KEY: PCWSTR = w!("Software\\BeautifulTaskbar");
+const KEY: PCWSTR = w!("Software\\MacOSInterface");
+/// Where the choices were kept while the program was called Beautiful
+/// Taskbar.
+const OLD_KEY: PCWSTR = w!("Software\\BeautifulTaskbar");
+const OLD_RUN_VALUE: PCWSTR = w!("BeautifulTaskbar");
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_VALUE: PCWSTR = w!("BeautifulTaskbar");
+const RUN_VALUE: PCWSTR = w!("MacOSInterface");
 const THEME_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 
 /// The smallest and largest icon, at 100% display scale.
@@ -43,6 +48,11 @@ pub struct Settings {
     pub tray: bool,
     /// The dock stands in for the Windows taskbar, which is hidden.
     pub replace: bool,
+    /// Windows open, go into the dock and fill the screen as on a Mac.
+    pub motion: bool,
+    /// A window put away pours into the dock like a genie; otherwise its
+    /// whole picture shrinks into it.
+    pub genie: bool,
     /// What the user keeps in the dock; `None` until the first start.
     pub pins: Option<Vec<String>>,
 }
@@ -64,6 +74,8 @@ impl Settings {
             bar: on(w!("MenuBar")),
             tray: on(w!("Tray")),
             replace: on(w!("Replace")),
+            motion: on(w!("Motion")),
+            genie: on(w!("Genie")),
             pins: list(w!("Pins")),
         }
     }
@@ -79,6 +91,8 @@ impl Settings {
         set_number(w!("MenuBar"), self.bar as u32);
         set_number(w!("Tray"), self.tray as u32);
         set_number(w!("Replace"), self.replace as u32);
+        set_number(w!("Motion"), self.motion as u32);
+        set_number(w!("Genie"), self.genie as u32);
         if let Some(pins) = &self.pins {
             set_list(w!("Pins"), pins);
         }
@@ -94,6 +108,65 @@ impl Settings {
     /// How many times larger the icon under the pointer gets; 1 is off.
     pub fn swell(&self) -> f32 {
         1.0 + self.magnify * (LARGEST_SWELL - 1.0)
+    }
+}
+
+/// Brings the choices along from the time the program had its old name,
+/// once: the first time it starts under the new one.
+pub fn carry_over() {
+    unsafe {
+        let mut new = HKEY::default();
+        if RegOpenKeyW(HKEY_CURRENT_USER, KEY, &mut new) == ERROR_SUCCESS {
+            let _ = RegCloseKey(new);
+            return;
+        }
+        if RegCreateKeyW(HKEY_CURRENT_USER, KEY, &mut new) != ERROR_SUCCESS {
+            return;
+        }
+        let _ = RegCopyTreeW(HKEY_CURRENT_USER, OLD_KEY, new);
+        let _ = RegCloseKey(new);
+        let mut size = 0u32;
+        let started = RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            OLD_RUN_VALUE,
+            windows::Win32::System::Registry::RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        ) == ERROR_SUCCESS;
+        if started {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, OLD_RUN_VALUE);
+            set_autostart(true);
+        }
+    }
+}
+
+/// How many times slower than usual windows move, for looking at a motion
+/// closely; 1 unless set by hand.
+pub fn motion_slow() -> f32 {
+    number(KEY, w!("MotionSlow")).map_or(1.0, |percent| (percent as f32 / 100.0).clamp(0.1, 100.0))
+}
+
+/// Whether the motions write down what they do, in a file next to the
+/// program; off unless set by hand.
+pub fn motion_notes() -> bool {
+    number(KEY, w!("MotionNotes")) == Some(1)
+}
+
+/// The windows that are see-through right now because their picture is
+/// moving, kept so that they can be shown again even after a crash.
+pub fn see_through() -> Vec<isize> {
+    list(w!("SeeThrough")).unwrap_or_default().iter().filter_map(|window| window.parse().ok()).collect()
+}
+
+pub fn remember_see_through(windows: &[isize]) {
+    if windows.is_empty() {
+        unsafe {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, KEY, w!("SeeThrough"));
+        }
+    } else {
+        set_list(w!("SeeThrough"), &windows.iter().map(|window| window.to_string()).collect::<Vec<_>>());
     }
 }
 

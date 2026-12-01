@@ -22,8 +22,8 @@ jobs:
       - run: cargo build --release --locked
       - uses: actions/upload-artifact@v4
         with:
-          name: beautiful-taskbar
-          path: target/release/beautiful-taskbar.exe
+          name: macos-interface
+          path: target/release/macos-interface.exe
           if-no-files-found: error
       # Runs the dock on the build machine and keeps pictures of the screen,
       # so every build shows that the dock works and what it looks like.

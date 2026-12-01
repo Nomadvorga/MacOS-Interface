@@ -9,11 +9,14 @@ mod bar;
 mod dock;
 #[cfg(windows)]
 mod draw;
+mod flight;
 #[cfg(windows)]
 mod glass;
 #[cfg(windows)]
 mod language;
 mod layout;
+#[cfg(windows)]
+mod motion;
 #[cfg(windows)]
 mod peek;
 #[cfg(windows)]
@@ -35,5 +38,5 @@ fn main() {
         std::process::exit(1);
     }
     #[cfg(not(windows))]
-    eprintln!("Beautiful Taskbar runs on Windows only");
+    eprintln!("MacOS Interface runs on Windows only");
 }

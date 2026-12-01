@@ -56,7 +56,9 @@ use windows::UI::Composition::Compositor;
 use crate::apps::{self, Known};
 use crate::bar::{self, Bar, Spot};
 use crate::draw::Painter;
+use crate::flight::Area;
 use crate::language;
+use crate::motion;
 use crate::peek::{self, Hit, Peek};
 use crate::layout::{self, Kind, Plan, Style};
 use crate::scene::{Art, Look, Piece, Scene};
@@ -65,8 +67,8 @@ use crate::settings::{self, Settings, USUAL_MAGNIFY};
 use crate::taskbar;
 use crate::tray;
 
-const CLASS: PCWSTR = w!("BeautifulTaskbar");
-const ERROR_FILE: &str = "beautiful-taskbar-error.txt";
+const CLASS: PCWSTR = w!("MacOSInterface");
+const ERROR_FILE: &str = "macos-interface-error.txt";
 const WM_TRAY: u32 = WM_APP + 1;
 /// Windows' notices to the dock as a bar at the screen edge.
 const WM_BAR: u32 = WM_APP + 2;
@@ -284,13 +286,14 @@ pub fn run() -> Result<()> {
         }
         // One dock per desktop. The handle is kept until the process ends,
         // which releases the name.
-        let _running = CreateMutexW(None, false, w!("Local\\BeautifulTaskbarRunning"));
+        let _running = CreateMutexW(None, false, w!("Local\\MacOSInterfaceRunning"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(());
         }
         // Whatever goes wrong, the user must not be left without a taskbar.
         std::panic::set_hook(Box::new(|panic| {
             note(&panic.to_string());
+            motion::rescue();
             taskbar::show();
         }));
 
@@ -313,7 +316,7 @@ pub fn run() -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             CLASS,
-            w!("Beautiful Taskbar"),
+            w!("MacOS Interface"),
             WS_POPUP,
             0,
             0,
@@ -336,6 +339,7 @@ pub fn run() -> Result<()> {
             note(&format!("{error:?}"));
         }
 
+        settings::carry_over();
         let settings = Settings::load();
         let dark = !settings::light_theme();
         let look = Look {
@@ -404,6 +408,9 @@ pub fn run() -> Result<()> {
         dock.measure();
         tried(dock.scene.restyle(dock.style()));
         dock.raise_bar();
+        if dock.settings.motion {
+            motion::start(hwnd, dock.settings.genie);
+        }
         dock.look(false);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if dock.settings.hiding {
@@ -641,7 +648,7 @@ impl Dock {
         if let Some(bar) = self.bar.as_mut().filter(|_| !menu) {
             let name = match in_front {
                 Some(item) => item.name.as_str(),
-                None if apps::ours(front) => "Beautiful Taskbar",
+                None if apps::ours(front) => "MacOS Interface",
                 None => "Desktop",
             };
             tried(bar.app(name));
@@ -672,6 +679,31 @@ impl Dock {
             }
             waiting
         });
+        self.point_windows();
+    }
+
+    /// Tells the window motions where on the screen each open window's
+    /// icon is, which is where the window goes when it is put away.
+    fn point_windows(&self) {
+        if !self.settings.motion {
+            return;
+        }
+        let top = self.top as f32 + self.plan.icon_top;
+        let place = |slot: &layout::Slot| Area {
+            left: self.screen.left as f32 + slot.left,
+            top,
+            right: self.screen.left as f32 + slot.left + slot.width,
+            bottom: top + self.plan.icon,
+        };
+        let icons = self
+            .items
+            .iter()
+            .zip(&self.plan.slots)
+            .flat_map(|(item, slot)| item.windows.iter().map(move |window| (window.0 as isize, place(slot))))
+            .collect();
+        // A window the dock has no icon for goes into the middle of it.
+        let middle = self.plan.pill.left + (self.plan.pill.width - self.plan.icon) / 2.0;
+        motion::aim(icons, place(&layout::Slot { left: middle, width: self.plan.icon }));
     }
 
     /// Lays the items out, shows them and puts the window in its place.
@@ -750,6 +782,7 @@ impl Dock {
             peek.raise();
         }
         self.shape();
+        self.point_windows();
     }
 
     /// Limits the window to the part that should take clicks right now, so
@@ -1064,7 +1097,7 @@ impl Dock {
         add(menu, MF_STRING, CMD_SETTINGS, "Dock Settings…");
         line(menu);
         add(menu, MF_STRING, CMD_TASKS, "Task Manager");
-        add(menu, MF_STRING, CMD_QUIT, "Quit Beautiful Taskbar");
+        add(menu, MF_STRING, CMD_QUIT, "Quit MacOS Interface");
         menu
     }
 
@@ -1284,7 +1317,9 @@ impl Dock {
 
     /// The settings as the settings window shows them.
     fn values(&self) -> Values {
-        let mut switches = [false; 8];
+        let mut switches = [false; 10];
+        switches[prefs::MOTION] = self.settings.motion;
+        switches[prefs::GENIE] = self.settings.genie;
         switches[prefs::PREVIEWS] = self.settings.previews;
         switches[prefs::HIDING] = self.settings.hiding;
         switches[prefs::BOUNCE] = self.settings.bounce;
@@ -1374,6 +1409,20 @@ impl Dock {
                         self.stand();
                     }
                     prefs::AUTOSTART => settings::set_autostart(on),
+                    prefs::MOTION => {
+                        self.settings.motion = on;
+                        match on {
+                            true => {
+                                motion::start(self.hwnd, self.settings.genie);
+                                self.point_windows();
+                            }
+                            false => motion::stop(),
+                        }
+                    }
+                    prefs::GENIE => {
+                        self.settings.genie = on;
+                        motion::choose(on);
+                    }
                     _ => {}
                 }
                 self.settings.save();
@@ -1563,6 +1612,7 @@ impl Dock {
     }
 
     unsafe fn shut_down(&mut self) {
+        motion::stop();
         prefs::close();
         self.unpeek();
         if let Some(peek) = self.peek.take() {
@@ -1591,7 +1641,7 @@ unsafe fn add_tray_icon(hwnd: HWND) {
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = WM_TRAY;
     data.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
-    for (slot, unit) in data.szTip.iter_mut().zip("Beautiful Taskbar".encode_utf16()) {
+    for (slot, unit) in data.szTip.iter_mut().zip("MacOS Interface".encode_utf16()) {
         *slot = unit;
     }
     let _ = Shell_NotifyIconW(NIM_ADD, &data);
@@ -1667,7 +1717,11 @@ unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
             return then;
         }
         Then::Open(id) => apps::start(&id),
-        Then::Forward(window) => apps::bring_forward(window),
+        Then::Forward(window) => {
+            // A window in the dock comes out of it the way it went in.
+            motion::bring_back(window);
+            apps::bring_forward(window);
+        }
         Then::Minimize(windows) => windows.into_iter().for_each(|window| apps::minimize(window)),
         Then::Close(windows) => windows.into_iter().for_each(|window| apps::close(window)),
         Then::StartMenu => apps::press_windows_key(None),
@@ -1685,7 +1739,7 @@ unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
             let answer = MessageBoxW(
                 None,
                 &HSTRING::from(question),
-                w!("Beautiful Taskbar"),
+                w!("MacOS Interface"),
                 MB_YESNO | MB_ICONQUESTION | MB_TOPMOST,
             );
             if answer == IDYES {

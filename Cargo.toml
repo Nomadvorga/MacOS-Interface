@@ -1,8 +1,8 @@
 [package]
-name = "beautiful-taskbar"
-version = "0.1.0"
+name = "macos-interface"
+version = "0.2.0"
 edition = "2021"
-description = "A macOS-style Liquid Glass dock for Windows"
+description = "The macOS interface for Windows: dock, menu bar and window motion"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.61"

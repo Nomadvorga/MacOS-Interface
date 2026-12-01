@@ -36,7 +36,7 @@ use crate::glass::Glass;
 use crate::layout::{self, Previews};
 use crate::shade;
 
-const CLASS: PCWSTR = w!("BeautifulTaskbarPreviews");
+const CLASS: PCWSTR = w!("MacOSInterfacePreviews");
 /// Sent when the pointer leaves the window, once asked for.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The row stays this far from the sides of the screen, at 100% scale.

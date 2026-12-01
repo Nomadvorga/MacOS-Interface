@@ -18,10 +18,16 @@ Add-Type -Namespace Native -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern int GetKeyboardLayoutList(int count, IntPtr list);
 [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
 [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int cx, int cy, uint flags);
+[StructLayout(LayoutKind.Sequential)] public struct Animation { public uint size; public int on; }
+[DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint action, uint size, ref Animation data, uint flags);
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
+[DllImport("user32.dll")] public static extern IntPtr GetWindowLongPtr(IntPtr window, int index);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
+[DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr window);
 '@
-$program = 'target\release\beautiful-taskbar.exe'
-$notes = 'target\release\beautiful-taskbar-error.txt'
-$choices = 'HKCU:\Software\BeautifulTaskbar'
+$program = 'target\release\macos-interface.exe'
+$notes = 'target\release\macos-interface-error.txt'
+$choices = 'HKCU:\Software\MacOSInterface'
 $theme = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
 $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $middle = [int]($screen.Width / 2)
@@ -122,7 +128,7 @@ for ($x = 0; $x -lt $screen.Width; $x += 40) {
 }
 $font = New-Object System.Drawing.Font 'Segoe UI', 20
 for ($y = 0; $y -lt $screen.Height; $y += 34) {
-    $paint.DrawString('Beautiful Taskbar 0123456789 the quick brown fox jumps over the lazy dog', $font, [System.Drawing.Brushes]::Black, 10, $y)
+    $paint.DrawString('MacOS Interface 0123456789 the quick brown fox jumps over the lazy dog', $font, [System.Drawing.Brushes]::Black, 10, $y)
 }
 # Not quite the whole screen: the dock steps aside for full-screen windows.
 $behind = New-Object System.Windows.Forms.Form
@@ -143,6 +149,9 @@ Wait 2
 $second = Start-Process notepad -PassThru
 Wait 2
 Point 5 60
+
+# Set to look at the windows' motions alone.
+if (-not $env:MOTION_ONLY) {
 
 # 1. As it comes: the dock in place of the Windows taskbar.
 Remove-Item $choices -Recurse -ErrorAction SilentlyContinue
@@ -167,9 +176,9 @@ if ((Front) -ne $had) {
 
 # The menu bar shows which language the app in front types in; its menu
 # switches it, and it follows when the language is switched elsewhere.
-$bar = [Native.Win]::FindWindow('BeautifulTaskbarMenuBar', 'Menu Bar')
+$bar = [Native.Win]::FindWindow('MacOSInterfaceMenuBar', 'Menu Bar')
 function Language-Shown {
-    $letters = [Native.Win]::GetProp($bar, 'BeautifulTaskbar.Language').ToInt64()
+    $letters = [Native.Win]::GetProp($bar, 'MacOSInterface.Language').ToInt64()
     if ($letters -eq 0) { '' } else { "$([char]($letters -shr 16))$([char]($letters -band 0xffff))" }
 }
 function Language-Of($window) {
@@ -189,7 +198,7 @@ Language-Check 'keyboard at first' 'EN' '0409'
 if ([Native.Win]::GetKeyboardLayoutList(0, [IntPtr]::Zero) -lt 2) {
     Write-Output 'this machine has one keyboard language only, so switching is not tried'
 } else {
-    Point ([Native.Win]::GetProp($bar, 'BeautifulTaskbar.LanguageAt').ToInt32()) 14
+    Point ([Native.Win]::GetProp($bar, 'MacOSInterface.LanguageAt').ToInt32()) 14
     Click 2 4
     Wait 1
     Shot '01d-languages'
@@ -214,7 +223,7 @@ Point 5 60
 
 # A program's icon in the notification area must turn up in the menu bar,
 # and a click on it there must reach the program.
-if ([Native.Win]::FindWindow('BeautifulTaskbarMenuBar', 'Menu Bar') -eq [IntPtr]::Zero) {
+if ([Native.Win]::FindWindow('MacOSInterfaceMenuBar', 'Menu Bar') -eq [IntPtr]::Zero) {
     Write-Output 'there is no menu bar'
     $script:failed = $true
 }
@@ -227,7 +236,7 @@ $icon.Visible = $true
 Wait 2
 Shot '01b-menu-bar-with-an-icon'
 # The newest icon is the last before the keyboard's language.
-$from = [Native.Win]::GetProp($bar, 'BeautifulTaskbar.LanguageAt').ToInt32() - 28
+$from = [Native.Win]::GetProp($bar, 'MacOSInterface.LanguageAt').ToInt32() - 28
 for ($x = $from; $x -gt $from - 60 -and $script:clicks -eq 0; $x -= 6) {
     [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point $x, 14
     Wait 0.3
@@ -254,7 +263,7 @@ Shot '04-pointer-away'
 # Pointing at an app with two windows shows a preview of each above its
 # icon, and a click on a preview brings that window to the front.
 function Previews {
-    $found = [Native.Win]::FindWindow('BeautifulTaskbarPreviews', 'Window Previews')
+    $found = [Native.Win]::FindWindow('MacOSInterfacePreviews', 'Window Previews')
     if ($found -ne [IntPtr]::Zero -and [Native.Win]::IsWindowVisible($found)) {
         # Left, top, right, bottom: a rectangle read as x, y, width, height.
         $place = New-Object System.Drawing.Rectangle
@@ -370,7 +379,7 @@ Click 8 16
 Wait 1
 [System.Windows.Forms.SendKeys]::SendWait('{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}')
 Wait 2
-$settings = [Native.Win]::FindWindow('BeautifulTaskbarSettings', 'Dock Settings')
+$settings = [Native.Win]::FindWindow('MacOSInterfaceSettings', 'Dock Settings')
 Desktop 'with the settings open' 'hidden'
 Shot '09c-settings'
 if ($settings -eq [IntPtr]::Zero) {
@@ -459,9 +468,9 @@ try {
 }
 Start-Dock
 Wait 3
-$bar = [Native.Win]::FindWindow('BeautifulTaskbarMenuBar', 'Menu Bar')
+$bar = [Native.Win]::FindWindow('MacOSInterfaceMenuBar', 'Menu Bar')
 # Icons stand 30 apart, the newest last before the keyboard's language.
-$newest = [Native.Win]::GetProp($bar, 'BeautifulTaskbar.LanguageAt').ToInt32() - 28
+$newest = [Native.Win]::GetProp($bar, 'MacOSInterface.LanguageAt').ToInt32() - 28
 function Front-Owner {
     $owner = 0
     [Native.Win]::GetWindowThreadProcessId([Native.Win]::GetForegroundWindow(), [ref]$owner) | Out-Null
@@ -511,7 +520,7 @@ $icon.add_MouseClick({ $script:clicks++ })
 $icon.add_MouseDoubleClick({ $script:doubles++ })
 $icon.Visible = $true
 Wait 2
-$newest = [Native.Win]::GetProp($bar, 'BeautifulTaskbar.LanguageAt').ToInt32() - 28
+$newest = [Native.Win]::GetProp($bar, 'MacOSInterface.LanguageAt').ToInt32() - 28
 Point $newest 14
 Click 2 4
 Wait 1
@@ -536,6 +545,196 @@ Point 5 60
 Stop-Dock 'fourth run'
 if ($telegram -and -not $telegram.HasExited) { $telegram.Kill() }
 Desktop 'at the end' 'shown' ($screen.Height - 48)
+
+
+}
+
+# 5. Windows that move as on a Mac: a new window grows out of its middle, a
+# window put away pours into its icon like a genie and pours back out, and
+# a window that fills the screen grows into it. Eight times slower than
+# usual here, so that the pictures taken on the way show the motion.
+Remove-Item $choices -Recurse -ErrorAction SilentlyContinue
+New-Item $choices -Force | Out-Null
+Set-ItemProperty $choices MotionSlow 800 -Type DWord
+Set-ItemProperty $choices MotionNotes 1 -Type DWord
+$diary = 'target\release\macos-interface-motion.txt'
+Remove-Item $diary -ErrorAction SilentlyContinue
+function Animate-Windows($on) {
+    $animation = New-Object Native.Win+Animation
+    $animation.size = 8
+    $animation.on = [int]$on
+    [Native.Win]::SystemParametersInfo(0x49, 8, [ref]$animation, 0) | Out-Null
+}
+function Film($name, $count, $gap) {
+    for ($frame = 1; $frame -le $count; $frame++) {
+        Wait $gap
+        Shot "$name-$frame"
+    }
+}
+function Moved($what) { [Native.Win]::GetProp($script:motion, "MacOSInterface.$what").ToInt32() }
+# After a motion: it must have happened, and the window must be left solid.
+function Landed($when, $what, $count, $window) {
+    $moved = Moved $what
+    $style = [Native.Win]::GetWindowLongPtr($window, -20).ToInt64()
+    Write-Output "${when}: $what $moved, window $(if ([Native.Win]::IsIconic($window)) { 'in the dock' } elseif ([Native.Win]::IsZoomed($window)) { 'fills the screen' } else { 'open' }), $(if ($style -band 0x80000) { 'see-through' } else { 'solid' })"
+    if ($moved -ne $count) {
+        Write-Output "${when}: $what should be $count"
+        $script:failed = $true
+    }
+    if ($style -band 0x80000) {
+        Write-Output "${when}: the window was left see-through"
+        $script:failed = $true
+    }
+}
+# Where the window's icon is in the dock, which the diary tells.
+function Icon-Of-Last {
+    $line = Get-Content $diary | Where-Object { $_ -match 'goes away' } | Select-Object -Last 1
+    if ($line -match 'to Area \{ left: ([\d.]+), top: ([\d.]+), right: ([\d.]+), bottom: ([\d.]+)') {
+        [int](([double]$Matches[1] + [double]$Matches[3]) / 2), [int](([double]$Matches[2] + [double]$Matches[4]) / 2)
+    } else {
+        Write-Output 'the diary does not say where the window went'
+        $script:failed = $true
+        $middle, ($screen.Height - 40)
+    }
+}
+function Put-Away($window) { [Native.Win]::PostMessage($window, 0x112, [IntPtr]0xF020, [IntPtr]::Zero) | Out-Null }
+function Click-Icon {
+    $x, $y = Icon-Of-Last
+    Point $x $y
+    Click 2 4
+}
+
+# One Notepad window only from here on, so that a click on Notepad's icon
+# can only mean that window.
+foreach ($old in $notepad, $second) { if (-not $old.HasExited) { $old.Kill() } }
+Animate-Windows $false
+Start-Dock
+$script:motion = [Native.Win]::FindWindow('MacOSInterfaceMotion', 'Window Motion')
+if ($script:motion -eq [IntPtr]::Zero) {
+    Write-Output 'nothing is there to move the windows'
+    $script:failed = $true
+}
+
+$pad = Start-Process notepad -PassThru
+Film '20-opening' 4 0.4
+Wait 2
+$window = $pad.MainWindowHandle
+Landed 'a window opened' 'Opened' 1 $window
+[Native.Win]::SetWindowPos($window, [IntPtr]::Zero, 150, 90, 560, 400, 0x14) | Out-Null
+Wait 1
+[System.Windows.Forms.SendKeys]::SendWait('A window on its way into the dock{ENTER}and back out of it')
+Wait 1
+Shot '21-before-the-genie'
+
+# Its own minimize button.
+Put-Away $window
+Film '22-genie' 5 0.7
+Wait 2
+Landed 'put away' 'PutAway' 1 $window
+Shot '23-in-the-dock'
+
+# A click on its icon brings it back the way it went.
+Click-Icon
+Film '24-genie-back' 5 0.7
+Wait 2
+Point 5 60
+Landed 'brought back' 'BroughtBack' 1 $window
+if ([Native.Win]::IsIconic($window) -or (Front) -notmatch 'Notepad') {
+    Write-Output "after the click on its icon the window is not back in front: '$(Front)'"
+    $script:failed = $true
+}
+Shot '25-back'
+
+# Clicked on its way into the dock, it turns round where it is.
+Put-Away $window
+Wait 1.6
+Shot '26-about-to-turn'
+Click-Icon
+Film '26-turned-round' 3 0.6
+Wait 2
+Point 5 60
+Landed 'turned round' 'BroughtBack' 2 $window
+if ([Native.Win]::IsIconic($window)) {
+    Write-Output 'the window that turned round is still in the dock'
+    $script:failed = $true
+}
+
+# With Windows' own animations on, as they are on most PCs, the window is
+# see-through while its picture moves, so that Windows' animation of it does
+# not show as well.
+Animate-Windows $true
+Wait 1
+Put-Away $window
+Film '27-genie-over-windows-own' 4 0.8
+Wait 2.5
+Landed 'put away, Windows animating' 'PutAway' 2 $window
+Click-Icon
+Film '28-back-over-windows-own' 4 0.8
+Wait 2.5
+Point 5 60
+Landed 'brought back, Windows animating' 'BroughtBack' 3 $window
+
+# The window's own maximize button, and back.
+[Native.Win]::PostMessage($window, 0x112, [IntPtr]0xF030, [IntPtr]::Zero) | Out-Null
+Film '29-zoom' 3 0.6
+Wait 2
+Landed 'zoomed' 'Zoomed' 1 $window
+Shot '30-zoomed'
+[Native.Win]::PostMessage($window, 0x112, [IntPtr]0xF120, [IntPtr]::Zero) | Out-Null
+Film '31-zoom-back' 3 0.6
+Wait 2
+Landed 'zoomed back' 'Zoomed' 2 $window
+
+# A window drawn by the graphics card, as browsers and most new apps are.
+try { Start-Process wt } catch { Write-Output "no terminal here: $_" }
+Film '32-terminal-opening' 4 0.4
+Wait 2
+Shot '33-terminal-open'
+Write-Output "with a terminal: opened $(Moved 'Opened')"
+Animate-Windows $false
+
+$script:dock.Refresh()
+$before = $script:dock.TotalProcessorTime.TotalMilliseconds
+Wait 6
+$script:dock.Refresh()
+Write-Output ('6 idle seconds after the motions: {0:N0} ms of processor time, {1:N1} MB of memory' -f ($script:dock.TotalProcessorTime.TotalMilliseconds - $before), ($script:dock.WorkingSet64 / 1MB))
+Stop-Dock 'fifth run'
+
+# 6. The plain way into the dock, chosen in the settings: the whole
+# picture shrinks into its icon.
+Set-ItemProperty $choices Genie 0 -Type DWord
+Start-Dock
+$script:motion = [Native.Win]::FindWindow('MacOSInterfaceMotion', 'Window Motion')
+Put-Away $window
+Film '34-scale' 3 0.7
+Wait 2
+Landed 'put away the plain way' 'PutAway' 1 $window
+Click-Icon
+Film '35-scale-back' 3 0.7
+Wait 2
+Point 5 60
+Landed 'brought back the plain way' 'BroughtBack' 1 $window
+Stop-Dock 'sixth run'
+
+# 7. At the speed windows really move, to count the frames.
+Remove-ItemProperty $choices MotionSlow
+Set-ItemProperty $choices Genie 1 -Type DWord
+Start-Dock
+$script:motion = [Native.Win]::FindWindow('MacOSInterfaceMotion', 'Window Motion')
+Put-Away $window
+Wait 0.2
+Shot '36-genie-at-full-speed'
+Wait 1.5
+Landed 'put away at full speed' 'PutAway' 1 $window
+Click-Icon
+Wait 1.5
+Point 5 60
+Landed 'brought back at full speed' 'BroughtBack' 1 $window
+Stop-Dock 'seventh run'
+Write-Output 'what the motions wrote down:'
+Get-Content $diary -ErrorAction SilentlyContinue
+Remove-Item $diary -ErrorAction SilentlyContinue
+if (-not $pad.HasExited) { $pad.Kill() }
 
 foreach ($pad in $notepad, $second) { if (-not $pad.HasExited) { $pad.Kill() } }
 if ($script:failed) { exit 1 }

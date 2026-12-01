@@ -1,8 +1,16 @@
-# Beautiful Taskbar
+# MacOS Interface
 
-A macOS-style Liquid Glass dock for Windows, written in Rust. It stands in
-for the Windows taskbar.
+The macOS interface for Windows, written in Rust: a Liquid Glass dock in
+place of the taskbar, a menu bar along the top, and windows that open, go
+into the dock and fill the screen the way they do on a Mac. It is built in
+parts; this page says what is there so far.
 
+- **Windows that move**: a new window grows out of its own middle. A
+  window you minimize pours into its icon in the dock like a genie, and
+  pours back out when you click the icon; click while it is still on its
+  way and it turns round where it is. A window you maximize, or put back to
+  its size, glides from one frame to the other. Every program's windows do
+  this, with their own buttons and keys; nothing is installed into them.
 - **Dock**: your pinned apps, the open apps with a dot under them, a Start
   tile and the Recycle Bin. Magnification that follows the pointer, name
   labels, the launch bounce, icons that slide in and out as apps open and
@@ -24,16 +32,24 @@ screen's refresh rate. The program only tells it where the pointer is, and
 sleeps whenever nothing changes: no redraw loop, and one wake-up a minute
 for the clock.
 
+A moving window is Windows' own live picture of it, the kind the taskbar
+shows in its previews, cut into strips for the genie and placed anew for
+each frame of the screen, whatever its rate, for the half second a motion
+lasts at most. The window itself is see-through meanwhile. Windows that
+cover the whole screen, such as games and films, are never touched.
+
 ## Get it
 
-Open the latest run under **Actions**, download the `beautiful-taskbar`
-artifact and start `beautiful-taskbar.exe`. Windows 10 (1903 or later) or
+Open the latest run under **Actions**, download the `macos-interface`
+artifact and start `macos-interface.exe`. Windows 10 (1903 or later) or
 Windows 11.
 
 ## Use it
 
 | | |
 |---|---|
+| A window's minimize button | The window pours into its icon in the dock. So does a click on the icon of the app in front. |
+| A window's maximize button, or a double click on its title | The window glides to its new size, and back. |
 | Click an icon | Opens the app, or brings it to the front. A click on the app in front goes on to its next window, or puts its only window away. |
 | Point at an icon | Its name; for an app with two or more windows, live previews of them. Click a preview to switch to that window, its × to close it. |
 | Right-click an icon | Its windows, to pick one; New Window; Keep in Dock; Close. |
@@ -48,19 +64,32 @@ Windows 11.
 
 **Dock Settings** has sliders for Size, Magnification and Liquid Glass
 (clear to tinted), and switches for hiding the dock, the launch bounce, the
-dots under open apps, the window previews, the menu bar, the notification-area icons, hiding the
-Windows taskbar and starting with Windows. Everything takes effect as you
-move it.
+dots under open apps, the window previews, the windows' motions, the genie
+(off, a minimized window shrinks into its icon as a whole, which macOS
+calls the scale effect), the menu bar, the notification-area icons, hiding
+the Windows taskbar and starting with Windows. Everything takes effect as
+you move it.
 
-Quitting puts the Windows taskbar back. So does `beautiful-taskbar.exe
+Quitting puts the Windows taskbar back. So does `macos-interface.exe
 --quit` from anywhere. If the dock is ever killed while the taskbar is
 hidden, start it again and quit it, or restart Explorer.
 
-`beautiful-taskbar.exe --software` paints the icons with the processor
+`macos-interface.exe --software` paints the icons with the processor
 instead of the graphics card, which keeps the graphics driver out of the
 program's memory.
 
 ## Not there yet
+
+- The three round buttons at the left of every window's title, the menus
+  of the app in front in the menu bar, Mission Control, Launchpad and the
+  rest of the Mac's look. They come part by part.
+- A window brought back by something other than the dock, such as Alt+Tab,
+  appears the Windows way. So does a window that closes.
+- Windows glide to their new size only while Windows' own "Animate windows
+  when minimizing and maximizing" is on, as it is unless you switched it
+  off: its animation is what hides the jump to the new size.
+- While it moves, a window's picture has square corners and no shadow, and
+  an app that takes long to answer can hold its window's motion up.
 
 - True refraction. Windows hands a program what is behind its window
   already blurred, and bending it like a lens would mean recording the
@@ -82,6 +111,7 @@ program's memory.
 cargo build --release
 ```
 
-`cargo test` checks the layout and magnification maths on any system. Each
-build on GitHub also runs the dock on the build machine, points and clicks
-at it, and keeps pictures of the screen as the `screenshots` artifact.
+`cargo test` checks the layout, the magnification and the paths of moving
+windows on any system. Each build on GitHub also runs the program on the
+build machine, points and clicks at it, moves windows in slow motion, and
+keeps pictures of the screen as the `screenshots` artifact.
