@@ -44,6 +44,8 @@ const SOURCE: u32 = 256;
 pub enum Art<'a> {
     /// The tile that opens the Start menu.
     Start,
+    /// The tile that opens Launchpad.
+    Launchpad,
     /// The shell's icon for this app or place.
     Shell(&'a str),
     Divider,
@@ -400,6 +402,7 @@ impl Scene {
         let finest = (side * self.look.magnify.max(1.0)).ceil();
         let picture = match piece.art {
             Art::Start => self.painter.start(finest).ok(),
+            Art::Launchpad => self.painter.launchpad(finest).ok(),
             Art::Shell(id) => {
                 self.shell_icon(id).and_then(|pixels| self.painter.icon(&pixels, finest).ok())
             }

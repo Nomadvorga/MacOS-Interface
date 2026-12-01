@@ -148,6 +148,12 @@ pub fn motion_slow() -> f32 {
     number(KEY, w!("MotionSlow")).map_or(1.0, |percent| (percent as f32 / 100.0).clamp(0.1, 100.0))
 }
 
+/// Whether the dock takes keys for itself, such as Alt and Space for
+/// Launchpad; set by hand to 0 to leave them to other programs.
+pub fn keys() -> bool {
+    number(KEY, w!("Keys")) != Some(0)
+}
+
 /// Whether the motions write down what they do, in a file next to the
 /// program; off unless set by hand.
 pub fn motion_notes() -> bool {

@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::rc::Rc;
 
-use windows::core::{w, Interface, Result, PCWSTR};
+use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -42,6 +42,10 @@ const TIMER_MINUTE: usize = 1;
 /// keyboard's language is shown, and its two letters as two numbers.
 const LANGUAGE_AT: PCWSTR = w!("MacOSInterface.LanguageAt");
 const LANGUAGE_IS: PCWSTR = w!("MacOSInterface.Language");
+/// How many menus the bar shows; the middle of each is left under
+/// `MacOSInterface.Menu0` and so on.
+const MENUS: PCWSTR = w!("MacOSInterface.Menus");
+const MOST_MENUS: usize = 16;
 
 // Sizes at 100% display scale.
 const HEIGHT: f32 = 30.0;
@@ -66,6 +70,8 @@ fn frosted(glass: f32) -> f32 {
 pub enum Spot {
     Mark,
     App,
+    /// One of the menus after the app's name, counted from the left.
+    Menu(usize),
     Icon(u64),
     Language,
     Switches,
@@ -99,6 +105,8 @@ pub struct Bar {
     bell: SpriteVisual,
     clock: SpriteVisual,
     icons: Vec<(u64, SpriteVisual)>,
+    /// The menus of the app in front, after its name.
+    menus: Vec<(String, SpriteVisual)>,
     /// What can be clicked: from where to where.
     spots: Vec<(Spot, f32, f32)>,
     name: String,
@@ -192,6 +200,7 @@ impl Bar {
             bell,
             clock,
             icons: Vec::new(),
+            menus: Vec::new(),
             spots: Vec::new(),
             name: String::new(),
             letters: String::new(),
@@ -269,6 +278,8 @@ impl Bar {
         let name = std::mem::take(&mut self.name);
         self.words(false, &name)?;
         self.name = name;
+        let titles: Vec<String> = self.menus.iter().map(|(title, _)| title.clone()).collect();
+        self.write_menus(&titles)?;
         self.tick()
     }
 
@@ -290,6 +301,37 @@ impl Bar {
         self.name = name.to_string();
         self.words(false, name)?;
         self.arrange()
+    }
+
+    /// Shows the menus of the app in front after its name.
+    pub unsafe fn menus(&mut self, titles: &[String]) -> Result<()> {
+        if self.menus.iter().map(|(title, _)| title).eq(titles) {
+            return Ok(());
+        }
+        self.write_menus(titles)?;
+        self.arrange()
+    }
+
+    unsafe fn write_menus(&mut self, titles: &[String]) -> Result<()> {
+        for (_, sprite) in self.menus.drain(..) {
+            self.root.Children()?.Remove(&sprite)?;
+        }
+        for title in titles {
+            let sprite = self.compositor.CreateSpriteVisual()?;
+            let (picture, width, height) = self.painter.words(title, TEXT * self.scale, false, self.shade())?;
+            sprite.SetBrush(&picture)?;
+            sprite.SetSize(flat(width, height))?;
+            self.root.Children()?.InsertAtTop(&sprite)?;
+            self.menus.push((title.clone(), sprite));
+        }
+        Ok(())
+    }
+
+    /// Where a menu's name starts on the screen, for its menu to hang
+    /// from.
+    pub fn menu_at(&self, index: usize) -> Option<i32> {
+        let (_, from, _) = self.spots.iter().find(|(spot, _, _)| *spot == Spot::Menu(index))?;
+        Some(self.kept?.left + *from as i32)
     }
 
     unsafe fn frame(&self, letters: &str) -> Result<()> {
@@ -366,6 +408,7 @@ impl Bar {
             x += wide + gap;
         }
 
+        let menus_from = x;
         let mut right = self.width - edge;
         let fixed = [
             (Spot::Clock, &self.clock),
@@ -387,6 +430,28 @@ impl Bar {
             }
             right -= gap;
         }
+
+        // The menus take the room that is left; those that do not fit are
+        // left out.
+        let space = (gap * 0.7).round();
+        let mut x = menus_from - half + space;
+        let mut shown = 0;
+        for (index, (_, sprite)) in self.menus.iter().enumerate() {
+            let wide = sprite.Size()?.X;
+            let fits = x + wide + space <= right;
+            sprite.SetIsVisible(fits)?;
+            if fits {
+                put(sprite, x)?;
+                self.spots.push((Spot::Menu(index), x - space, x + wide + space));
+                if index < MOST_MENUS {
+                    let name = HSTRING::from(format!("MacOSInterface.Menu{index}"));
+                    self.tell_others(PCWSTR(name.as_ptr()), (x + wide / 2.0) as isize);
+                }
+                shown += 1;
+            }
+            x += wide + 2.0 * space;
+        }
+        self.tell_others(MENUS, shown);
         Ok(())
     }
 
@@ -405,8 +470,12 @@ impl Bar {
 
     pub unsafe fn close(self) {
         taskbar::leave(self.hwnd);
-        for name in [LANGUAGE_AT, LANGUAGE_IS] {
+        for name in [LANGUAGE_AT, LANGUAGE_IS, MENUS] {
             let _ = RemovePropW(self.hwnd, name);
+        }
+        for index in 0..MOST_MENUS {
+            let name = HSTRING::from(format!("MacOSInterface.Menu{index}"));
+            let _ = RemovePropW(self.hwnd, PCWSTR(name.as_ptr()));
         }
         let _ = DestroyWindow(self.hwnd);
     }

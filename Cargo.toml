@@ -1,8 +1,8 @@
 [package]
 name = "macos-interface"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "The macOS interface for Windows: dock, menu bar and window motion"
+description = "The macOS interface for Windows: dock, menu bar, Launchpad, Mission Control and window motion"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.61"

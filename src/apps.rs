@@ -33,10 +33,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN,
 };
 use windows::Win32::UI::Shell::{
-    IShellItem, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName,
-    SHEmptyRecycleBinW, ShellExecuteW, ShellLink, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY,
+    BHID_EnumItems, IEnumShellItems, IShellItem, IShellItemImageFactory, IShellLinkW,
+    SHCreateItemFromParsingName, SHEmptyRecycleBinW, ShellExecuteW, ShellLink, SIGDN,
+    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, GetMenu, GetMenuItemCount, GetMenuItemInfoW, GetMenuStringW,
+    GetSubMenu, IsZoomed, SendMessageTimeoutW, HMENU, MENUITEMINFOW, MFS_CHECKED, MFS_DISABLED,
+    MFT_SEPARATOR, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SMTO_ABORTIFHUNG, SW_MAXIMIZE,
+    WM_INITMENUPOPUP,
     EnumChildWindows, EnumWindows, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
     ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, SC_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WM_CLOSE,
@@ -47,6 +53,9 @@ use crate::draw::Pixels;
 
 pub const BIN: &str = "shell:RecycleBinFolder";
 const STORE_APPS: &str = "shell:AppsFolder\\";
+/// What the Start menu lists besides apps: their manuals, web pages and
+/// the like, told by what they open.
+const NOT_APPS: [&str; 10] = [".url", ".txt", ".html", ".htm", ".chm", ".pdf", ".rtf", ".md", ".ini", ".bat"];
 
 /// An app with windows open, front-most window first.
 pub struct Open {
@@ -343,6 +352,51 @@ pub unsafe fn open(own: HWND, known: &mut Known) -> Vec<Open> {
     apps
 }
 
+/// Every app the Start menu lists, by name: what it is called and what
+/// the shell opens to start it.
+pub unsafe fn installed() -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(w!("shell:AppsFolder"), None) else {
+        return found;
+    };
+    let Ok(list) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return found };
+    loop {
+        let mut next = [None];
+        let mut fetched = 0u32;
+        if list.Next(&mut next, Some(&mut fetched)).is_err() || fetched == 0 {
+            break;
+        }
+        let Some(item) = next[0].take() else { break };
+        let said = |kind: SIGDN| {
+            item.GetDisplayName(kind).ok().map(|name| {
+                let said = name.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(name.0 as *const c_void));
+                said
+            })
+        };
+        let (Some(name), Some(id)) = (said(SIGDN_NORMALDISPLAY), said(SIGDN_PARENTRELATIVEPARSING)) else { continue };
+        let (lower, opens) = (name.to_lowercase(), id.to_lowercase());
+        let app = !name.is_empty()
+            && !id.is_empty()
+            && !lower.contains("uninstall")
+            && !NOT_APPS.iter().any(|kind| opens.ends_with(kind));
+        if app {
+            found.push((name, format!("{STORE_APPS}{id}")));
+        }
+    }
+    found.sort_by_key(|(name, _)| name.to_lowercase());
+    found.dedup_by(|one, other| one.0 == other.0);
+    found
+}
+
+/// These windows as they lie on the screen, the front-most first.
+pub unsafe fn stacked(windows: &[HWND]) -> Vec<HWND> {
+    let mut all: Vec<HWND> = Vec::new();
+    let _ = EnumWindows(Some(collect), LPARAM(&raw mut all as isize));
+    all.retain(|window| windows.contains(window));
+    all
+}
+
 /// What a window's title bar says.
 pub unsafe fn title(hwnd: HWND) -> String {
     let mut title = [0u16; 200];
@@ -378,6 +432,97 @@ pub unsafe fn minimize(hwnd: HWND) {
 
 pub unsafe fn close(hwnd: HWND) {
     let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+}
+
+/// Makes a window fill the screen, or go back to the size it had.
+pub unsafe fn zoom(hwnd: HWND) {
+    let _ = ShowWindowAsync(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+}
+
+/// The names in a window's own menu bar, without the marks that underline
+/// a letter for the keyboard. None for a window without one.
+pub unsafe fn menu_titles(hwnd: HWND) -> Vec<String> {
+    let menu = GetMenu(hwnd);
+    if menu.is_invalid() {
+        return Vec::new();
+    }
+    (0..GetMenuItemCount(Some(menu)).max(0))
+        .map(|at| {
+            let mut name = [0u16; 80];
+            let length = GetMenuStringW(menu, at as u32, Some(&mut name), MF_BYPOSITION).max(0) as usize;
+            String::from_utf16_lossy(&name[..length]).replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&")
+        })
+        .collect()
+}
+
+/// A copy of one menu of a window's menu bar, as it is right now. The
+/// window's own menu belongs to its program and cannot be shown from
+/// here; what is chosen from the copy is passed on with `choose`.
+pub unsafe fn menu_copy(hwnd: HWND, index: usize) -> Option<HMENU> {
+    let menu = GetMenu(hwnd);
+    let part = GetSubMenu(menu, index as i32);
+    (!part.is_invalid()).then(|| copy(part, hwnd, index, 0)).flatten()
+}
+
+unsafe fn copy(from: HMENU, hwnd: HWND, index: usize, depth: u32) -> Option<HMENU> {
+    // The program brings its menu up to date, as it does before showing
+    // it itself: what can be done right now, and what is ticked.
+    let _ = SendMessageTimeoutW(
+        hwnd,
+        WM_INITMENUPOPUP,
+        WPARAM(from.0 as usize),
+        LPARAM(index as isize),
+        SMTO_ABORTIFHUNG,
+        200,
+        None,
+    );
+    let to = CreatePopupMenu().ok()?;
+    for at in 0..GetMenuItemCount(Some(from)).max(0) as u32 {
+        let mut name = [0u16; 256];
+        let mut item = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU | MIIM_STRING,
+            dwTypeData: PWSTR(name.as_mut_ptr()),
+            cch: name.len() as u32 - 1,
+            ..Default::default()
+        };
+        if GetMenuItemInfoW(from, at, true, &mut item).is_err() {
+            continue;
+        }
+        if item.fType.contains(MFT_SEPARATOR) {
+            let _ = AppendMenuW(to, MF_SEPARATOR, 0, PCWSTR::null());
+            continue;
+        }
+        let mut flags = MF_STRING;
+        if item.fState.contains(MFS_DISABLED) {
+            flags |= MF_GRAYED;
+        }
+        if item.fState.contains(MFS_CHECKED) {
+            flags |= MF_CHECKED;
+        }
+        let name = HSTRING::from(text(&name));
+        let inner = match item.hSubMenu.is_invalid() || depth >= 3 {
+            true => None,
+            false => copy(item.hSubMenu, hwnd, at as usize, depth + 1),
+        };
+        let _ = match inner {
+            Some(inner) => AppendMenuW(to, flags | MF_POPUP, inner.0 as usize, &name),
+            None => AppendMenuW(to, flags, item.wID as usize, &name),
+        };
+    }
+    Some(to)
+}
+
+/// Presses these keys together in the window in front, as the user would.
+pub unsafe fn press(keys: &[u16]) {
+    let key = |key: u16, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(key), dwFlags: flags, ..Default::default() } },
+    };
+    let down = keys.iter().map(|&code| key(code, Default::default()));
+    let up = keys.iter().rev().map(|&code| key(code, KEYEVENTF_KEYUP));
+    let presses: Vec<INPUT> = down.chain(up).collect();
+    SendInput(&presses, size_of::<INPUT>() as i32);
 }
 
 pub unsafe fn empty_bin(owner: HWND) {

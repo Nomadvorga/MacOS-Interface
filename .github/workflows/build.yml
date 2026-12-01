@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      only:
+        description: 'Look at some parts alone: dock, motion, launchpad, mission, menus'
+        required: false
 
 jobs:
   windows:
@@ -29,6 +33,8 @@ jobs:
       # so every build shows that the dock works and what it looks like.
       - name: Screenshots
         shell: pwsh
+        env:
+          ONLY: ${{ inputs.only }}
         run: .github/screenshot.ps1
       - uses: actions/upload-artifact@v4
         if: always()

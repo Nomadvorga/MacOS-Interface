@@ -24,6 +24,7 @@ Add-Type -Namespace Native -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern IntPtr GetWindowLongPtr(IntPtr window, int index);
 [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
 [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr window);
+[DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SystemParametersInfoW")] public static extern bool SetWallpaper(uint action, uint size, string path, uint flags);
 '@
 $program = 'target\release\macos-interface.exe'
 $notes = 'target\release\macos-interface-error.txt'
@@ -150,8 +151,20 @@ $second = Start-Process notepad -PassThru
 Wait 2
 Point 5 60
 
-# Set to look at the windows' motions alone.
-if (-not $env:MOTION_ONLY) {
+# Set to look at some parts alone: dock, motion, launchpad, mission or
+# menus, with commas between them.
+$only = $env:ONLY
+if ($env:MOTION_ONLY) { $only = 'motion' }
+function Part($name) { -not $only -or ($only -split ',') -contains $name }
+$row = $screen.Height - 40
+# Where the dock's icons are as it comes: Start, Launchpad, File Explorer,
+# Edge and Notepad, then the bin.
+$startAt = $middle - 209
+$launchpadAt = $middle - 151
+$frontAt = $middle - 93
+$edgeAt = $middle - 35
+$notepadAt = $middle + 29
+if (Part 'dock') {
 
 # 1. As it comes: the dock in place of the Windows taskbar.
 Remove-Item $choices -Recurse -ErrorAction SilentlyContinue
@@ -252,10 +265,9 @@ if ($script:clicks -eq 0) {
 $icon.Visible = $false
 $icon.Dispose()
 Point 5 60
-$row = $screen.Height - 40
-Point $middle $row
+Point $notepadAt $row
 Shot '02-pointer-on-notepad'
-Point ($middle - 64) $row
+Point $edgeAt $row
 Shot '03-pointer-on-edge'
 Point 5 60
 Shot '04-pointer-away'
@@ -271,7 +283,7 @@ function Previews {
         $place
     }
 }
-Point $middle $row
+Point $notepadAt $row
 Wait 1
 Shot '04b-previews'
 $box = Previews
@@ -305,7 +317,7 @@ if (Previews) {
 
 # Notepad is in front, so a click on its icon puts it away and the next
 # click brings it back.
-Point $middle $row
+Point $notepadAt $row
 Click 2 4
 Wait 1
 Desktop 'after a click on Notepad' 'hidden'
@@ -322,7 +334,7 @@ Shot '06-menu-with-two-windows'
 [System.Windows.Forms.SendKeys]::SendWait('{DOWN}{DOWN}{ENTER}')
 Wait 1
 Desktop 'after picking the second window from the menu' 'hidden'
-Point ($middle - 64) $row
+Point $edgeAt $row
 
 # A click on an app that is not open starts it; its icon jumps meanwhile.
 Click 2 4
@@ -337,11 +349,11 @@ Shot '09-edge-closed'
 
 # Dragging Notepad's icon to the front of the row moves it there and keeps
 # it in the dock.
-Point $middle $row
+Point $notepadAt $row
 [Native.Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-Point ($middle - 20) $row
-Point ($middle - 64) $row
-Point ($middle - 122) $row
+Point ($notepadAt - 20) $row
+Point $edgeAt $row
+Point $frontAt $row
 [Native.Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
 Wait 1
 Point 5 60
@@ -349,7 +361,7 @@ Shot '09b-notepad-moved-to-the-front'
 
 # The button at the end of a preview's title closes that window, and the
 # previews go with the last but one.
-Point ($middle - 122) $row
+Point $frontAt $row
 Wait 1
 $box = Previews
 if (-not $box) {
@@ -374,7 +386,7 @@ Point 5 60
 
 # The settings window, opened from the menu of the Start tile: Size all the
 # way up, then the dots under open apps switched off.
-Point ($middle - 180) $row
+Point $startAt $row
 Click 8 16
 Wait 1
 [System.Windows.Forms.SendKeys]::SendWait('{DOWN}{DOWN}{DOWN}{DOWN}{ENTER}')
@@ -546,9 +558,9 @@ Stop-Dock 'fourth run'
 if ($telegram -and -not $telegram.HasExited) { $telegram.Kill() }
 Desktop 'at the end' 'shown' ($screen.Height - 48)
 
-
 }
 
+if (Part 'motion') {
 # 5. Windows that move as on a Mac: a new window grows out of its middle, a
 # window put away pours into its icon like a genie and pours back out, and
 # a window that fills the screen grows into it. Eight times slower than
@@ -735,6 +747,356 @@ Write-Output 'what the motions wrote down:'
 Get-Content $diary -ErrorAction SilentlyContinue
 Remove-Item $diary -ErrorAction SilentlyContinue
 if (-not $pad.HasExited) { $pad.Kill() }
+}
+
+# 8. Launchpad: every app on a pane of glass, found by typing its name.
+if (Part 'launchpad') {
+Remove-Item $choices -Recurse -ErrorAction SilentlyContinue
+Start-Dock
+function Launchpad {
+    $found = [Native.Win]::FindWindow('MacOSInterfaceLaunchpad', 'Launchpad')
+    if ($found -ne [IntPtr]::Zero -and [Native.Win]::IsWindowVisible($found)) { $found }
+}
+function Launchpad-Says($pad, $what) { [Native.Win]::GetProp($pad, "MacOSInterface.$what").ToInt32() }
+function Launchpad-Check($when, $open) {
+    $pad = Launchpad
+    if ([bool]$pad -ne $open) {
+        Write-Output "${when}: Launchpad should be $(if ($open) { 'open' } else { 'closed' })"
+        $script:failed = $true
+    }
+    $pad
+}
+Launchpad-Check 'before it is asked for' $false | Out-Null
+
+# A click on its icon in the dock opens it, and it takes the keyboard.
+Point $launchpadAt $row
+Shot '40-pointer-on-launchpad'
+Click 2 4
+Wait 2
+Point 5 60
+Shot '41-launchpad'
+$pad = Launchpad-Check 'after a click on its icon' $true
+if ($pad) {
+    $apps = Launchpad-Says $pad 'Apps'
+    Write-Output "Launchpad: $apps apps, up in $(Launchpad-Says $pad 'OpenedIn') ms, $(Launchpad-Says $pad 'Icons') with their icon after two seconds, front window: $(Front)"
+    if ($apps -lt 5) {
+        Write-Output 'Launchpad should list the apps of this machine'
+        $script:failed = $true
+    }
+    if ([Native.Win]::GetForegroundWindow() -ne $pad) {
+        Write-Output 'Launchpad should be the window in front, to type in'
+        $script:failed = $true
+    }
+    # The wheel slides the grid; arrows choose an app.
+    $place = New-Object System.Drawing.Rectangle
+    [Native.Win]::GetWindowRect($pad, [ref]$place) | Out-Null
+    Point ([int](($place.X + $place.Width) / 2)) ([int](($place.Y + $place.Height) / 2))
+    [Native.Win]::mouse_event(0x0800, 0, 0, [uint32]::MaxValue - 239, [UIntPtr]::Zero)
+    Wait 1
+    Shot '42-launchpad-slid'
+    Write-Output "after the wheel: $(Launchpad-Says $pad 'Icons') apps have their icon"
+    [System.Windows.Forms.SendKeys]::SendWait('{HOME}{RIGHT}{RIGHT}{DOWN}')
+    Wait 1
+    Shot '43-launchpad-arrows'
+
+    # Typing searches, and Return opens what was found first.
+    $before = @(Get-Process notepad -ErrorAction SilentlyContinue).Count
+    [System.Windows.Forms.SendKeys]::SendWait('notep')
+    Wait 1
+    Shot '44-launchpad-search'
+    $found = Launchpad-Says $pad 'Found'
+    Write-Output "a search for 'notep' found $found app(s)"
+    if ($found -lt 1 -or $found -ge $apps) {
+        Write-Output 'the search should find Notepad and leave the rest out'
+        $script:failed = $true
+    }
+    [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    Wait 3
+    Shot '45-launchpad-opened-notepad'
+    Launchpad-Check 'after opening an app' $false | Out-Null
+    $after = @(Get-Process notepad -ErrorAction SilentlyContinue)
+    Write-Output "Notepad windows before and after Return: $before, $($after.Count); front window: $(Front)"
+    if ($after.Count -le $before) {
+        Write-Output 'Return should have opened Notepad'
+        $script:failed = $true
+    }
+    $after | Sort-Object StartTime | Select-Object -Last ($after.Count - $before) | Stop-Process -Force
+    Wait 1
+}
+
+# Alt and Space open it from anywhere; Escape first clears the search and
+# then closes it, and the window that was in front is in front again.
+$had = Front
+[System.Windows.Forms.SendKeys]::SendWait('% ')
+Wait 2
+$pad = Launchpad-Check 'after Alt and Space' $true
+[System.Windows.Forms.SendKeys]::SendWait('zzzz')
+Wait 1
+Shot '46-launchpad-nothing-found'
+if ($pad -and (Launchpad-Says $pad 'Found') -ne 0) {
+    Write-Output 'a search for zzzz should find nothing'
+    $script:failed = $true
+}
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Wait 1
+Launchpad-Check 'after Escape with a search' $true | Out-Null
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Wait 1
+Launchpad-Check 'after Escape' $false | Out-Null
+if ((Front) -ne $had) {
+    Write-Output "closing Launchpad should leave '$had' in front, not '$(Front)'"
+    $script:failed = $true
+}
+
+# Asked for from outside, it opens too, and a click elsewhere closes it.
+Start-Process -FilePath $program -ArgumentList '--launchpad' -Wait
+Wait 2
+Launchpad-Check 'after --launchpad' $true | Out-Null
+Point 60 300
+Click 2 4
+Wait 1
+Launchpad-Check 'after a click elsewhere' $false | Out-Null
+Point 5 60
+
+$script:dock.Refresh()
+$before = $script:dock.TotalProcessorTime.TotalMilliseconds
+Wait 8
+$script:dock.Refresh()
+Write-Output ('8 idle seconds after Launchpad: {0:N0} ms of processor time, {1:N1} MB of memory' -f ($script:dock.TotalProcessorTime.TotalMilliseconds - $before), ($script:dock.WorkingSet64 / 1MB))
+Stop-Dock 'eighth run'
+
+# The other Windows look.
+$light = (Get-ItemProperty $theme -ErrorAction SilentlyContinue).SystemUsesLightTheme
+Set-ItemProperty $theme SystemUsesLightTheme (1 - [int]$light) -Type DWord
+Start-Dock
+Point $launchpadAt $row
+Click 2 4
+Wait 2
+Point 5 60
+Shot '47-launchpad-other-look'
+Launchpad-Check 'in the other look' $true | Out-Null
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Wait 1
+Stop-Dock 'ninth run'
+Set-ItemProperty $theme SystemUsesLightTheme ([int]$light) -Type DWord
+}
+
+# 9. Mission Control: every window made smaller and set out side by side
+# over the desktop, to pick one from. Eight times slower than usual at
+# first, so that the pictures taken on the way show the windows flying.
+if (Part 'mission') {
+Remove-Item $choices -Recurse -ErrorAction SilentlyContinue
+New-Item $choices -Force | Out-Null
+Set-ItemProperty $choices MotionSlow 800 -Type DWord
+# A desktop that can be told from the windows on it.
+$paper = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+$brush = [System.Drawing.Graphics]::FromImage($paper)
+$brush.Clear([System.Drawing.Color]::Teal)
+$brush.DrawString('the desktop', (New-Object System.Drawing.Font 'Segoe UI', 44), [System.Drawing.Brushes]::White, 60, 330)
+$file = Join-Path $env:TEMP 'desktop.bmp'
+$paper.Save($file, [System.Drawing.Imaging.ImageFormat]::Bmp)
+[Native.Win]::SetWallpaper(20, 0, $file, 3) | Out-Null
+$pads = @()
+foreach ($place in @(40, 80, 520, 380), @(400, 140, 560, 420), @(200, 300, 500, 330)) {
+    $pad = Start-Process notepad -PassThru
+    Wait 2
+    [Native.Win]::SetWindowPos($pad.MainWindowHandle, [IntPtr]::Zero, $place[0], $place[1], $place[2], $place[3], 0x14) | Out-Null
+    $pads += $pad
+}
+Start-Dock
+function Mission {
+    $found = [Native.Win]::FindWindow('MacOSInterfaceMissionControl', 'Mission Control')
+    if ($found -ne [IntPtr]::Zero -and [Native.Win]::IsWindowVisible($found)) { $found }
+}
+function Mission-Says($mission, $what) { [Native.Win]::GetProp($mission, "MacOSInterface.$what").ToInt32() }
+function Mission-Check($when, $open) {
+    $mission = Mission
+    if ([bool]$mission -ne $open) {
+        Write-Output "${when}: Mission Control should be $(if ($open) { 'open' } else { 'closed' })"
+        $script:failed = $true
+    }
+    $mission
+}
+function Film($name, $count, $gap) {
+    for ($frame = 1; $frame -le $count; $frame++) {
+        Wait $gap
+        Shot "$name-$frame"
+    }
+}
+Shot '50-before-mission-control'
+$had = Front
+
+# Asked for from outside: the windows fly apart.
+Start-Process -FilePath $program -ArgumentList '--mission-control'
+Film '51-windows-flying-apart' 3 0.6
+Wait 3
+Point 5 400
+Shot '52-mission-control'
+$mission = Mission-Check 'after --mission-control' $true
+if ($mission) {
+    $count = Mission-Says $mission 'Windows'
+    Write-Output "Mission Control: $count windows set out, front window: $(Front)"
+    if ($count -lt 4) {
+        Write-Output 'it should set out the three Notepad windows and the striped one'
+        $script:failed = $true
+    }
+    if ([Native.Win]::GetForegroundWindow() -ne $mission) {
+        Write-Output 'Mission Control should be the window in front'
+        $script:failed = $true
+    }
+    # Pointing at a window frames it and names it; a click brings it to
+    # the front. The rear-most one here, which was behind all others.
+    $at = Mission-Says $mission 'RearAt'
+    Point ($at -shr 16) ($at -band 0xffff)
+    Wait 1
+    Shot '53-pointer-on-the-rear-window'
+    Click 2 4
+    Film '54-windows-flying-back' 3 0.6
+    Wait 3
+    Point 5 60
+    Shot '55-the-rear-window-in-front'
+    Mission-Check 'after a click on a window' $false | Out-Null
+    Write-Output "in front before: '$had', after a click on the rear-most window: '$(Front)'"
+    if ((Front) -eq $had) {
+        Write-Output 'the click should have brought another window to the front'
+        $script:failed = $true
+    }
+}
+
+# At the speed it really moves: Control, Windows and Up open it, the
+# arrows go through the windows, and Escape closes it again.
+Remove-ItemProperty $choices MotionSlow
+$had = Front
+foreach ($key in 0x11, 0x5B, 0x26) { [Native.Win]::keybd_event($key, 0, 0, [UIntPtr]::Zero) }
+foreach ($key in 0x26, 0x5B, 0x11) { [Native.Win]::keybd_event($key, 0, 2, [UIntPtr]::Zero) }
+Wait 2
+$mission = Mission-Check 'after Control, Windows and Up' $true
+[System.Windows.Forms.SendKeys]::SendWait('{RIGHT}{RIGHT}')
+Wait 1
+Shot '56-mission-control-by-keys'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Wait 2
+Mission-Check 'after Escape' $false | Out-Null
+if ((Front) -ne $had) {
+    Write-Output "closing Mission Control should leave '$had' in front, not '$(Front)'"
+    $script:failed = $true
+}
+
+# Return brings the window the arrows chose to the front.
+Start-Process -FilePath $program -ArgumentList '--mission-control' -Wait
+Wait 2
+Mission-Check 'opened again' $true | Out-Null
+[System.Windows.Forms.SendKeys]::SendWait('{RIGHT}{RIGHT}{ENTER}')
+Wait 2
+Mission-Check 'after Return' $false | Out-Null
+Write-Output "in front before: '$had', after choosing with the arrows: '$(Front)'"
+
+# A click on the desktop's name puts every window away.
+Start-Process -FilePath $program -ArgumentList '--mission-control' -Wait
+Wait 2
+$mission = Mission-Check 'opened a third time' $true
+if ($mission) {
+    $place = New-Object System.Drawing.Rectangle
+    [Native.Win]::GetWindowRect($mission, [ref]$place) | Out-Null
+    Point ([int](($place.X + $place.Width) / 2)) ($place.Y + 27)
+    Click 2 4
+    Wait 4
+    Point 5 60
+    Shot '57-the-desktop'
+    Mission-Check 'after a click on the desktop' $false | Out-Null
+    $open = @($pads | Where-Object { -not [Native.Win]::IsIconic($_.MainWindowHandle) }).Count
+    Write-Output "Notepad windows still open after a click on the desktop: $open"
+    if ($open -ne 0) {
+        Write-Output 'a click on the desktop should put every window away'
+        $script:failed = $true
+    }
+}
+
+$script:dock.Refresh()
+$before = $script:dock.TotalProcessorTime.TotalMilliseconds
+Wait 8
+$script:dock.Refresh()
+Write-Output ('8 idle seconds after Mission Control: {0:N0} ms of processor time, {1:N1} MB of memory' -f ($script:dock.TotalProcessorTime.TotalMilliseconds - $before), ($script:dock.WorkingSet64 / 1MB))
+Stop-Dock 'tenth run'
+foreach ($pad in $pads) { if (-not $pad.HasExited) { $pad.Kill() } }
+}
+
+# 10. The menu bar shows the menus of the app in front: the app's own if
+# its window has a menu bar, and one for its windows.
+if (Part 'menus') {
+Remove-Item $choices -Recurse -ErrorAction SilentlyContinue
+$pad = Start-Process notepad -PassThru
+Wait 2
+[Native.Win]::SetWindowPos($pad.MainWindowHandle, [IntPtr]::Zero, 120, 110, 620, 420, 0x14) | Out-Null
+Start-Dock
+$bar = [Native.Win]::FindWindow('MacOSInterfaceMenuBar', 'Menu Bar')
+function Menus { [Native.Win]::GetProp($bar, 'MacOSInterface.Menus').ToInt32() }
+function Menu-Click($index) {
+    Point ([Native.Win]::GetProp($bar, "MacOSInterface.Menu$index").ToInt32()) 14
+    Click 2 4
+    Wait 1
+}
+Point-In $pad.MainWindowHandle 300 200
+Click 2 4
+Wait 1
+Point 5 60
+Shot '60-menus-of-notepad'
+Write-Output "in front: '$(Front)', menus in the menu bar: $(Menus)"
+if ((Menus) -ne 6) {
+    Write-Output 'Notepad should have File, Edit, Format, View and Help of its own, and Window'
+    $script:failed = $true
+}
+# Its Edit menu; the last thing in it writes the time and the date.
+Menu-Click 1
+Shot '61-edit-menu-of-notepad'
+[System.Windows.Forms.SendKeys]::SendWait('{UP}{ENTER}')
+Wait 1
+Point 5 60
+Shot '62-time-and-date-written'
+Write-Output "after Time/Date from the menu bar: '$(Front)'"
+if ((Front) -notlike '`**Notepad') {
+    Write-Output 'Notepad should have written the time and be in front, with unsaved changes'
+    $script:failed = $true
+}
+# The Window menu: Zoom makes the window fill the screen.
+Menu-Click 5
+Shot '63-window-menu'
+[System.Windows.Forms.SendKeys]::SendWait('{DOWN}{DOWN}{ENTER}')
+Wait 2
+Point 5 60
+Shot '64-zoomed-from-the-menu'
+if (-not [Native.Win]::IsZoomed($pad.MainWindowHandle)) {
+    Write-Output 'Zoom in the Window menu should make the window fill the screen'
+    $script:failed = $true
+}
+
+# An app without a menu bar of its own gets File, Edit, View and Window.
+$behind.Activate()
+Wait 1
+Shot '65-menus-of-an-app-without-any'
+Write-Output "in front: '$(Front)', menus in the menu bar: $(Menus)"
+if ((Menus) -ne 4) {
+    Write-Output 'an app without menus should get File, Edit, View and Window'
+    $script:failed = $true
+}
+Menu-Click 1
+Shot '66-edit-menu-for-any-app'
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Wait 1
+# Window, Minimize puts its window away.
+Menu-Click 3
+[System.Windows.Forms.SendKeys]::SendWait('{DOWN}{ENTER}')
+Wait 3
+Write-Output "the striped window after Minimize from the menu bar: $($behind.WindowState)"
+if ($behind.WindowState -ne 'Minimized') {
+    Write-Output 'Minimize in the Window menu should put the window away'
+    $script:failed = $true
+}
+$behind.WindowState = 'Normal'
+Wait 2
+Stop-Dock 'eleventh run'
+if (-not $pad.HasExited) { $pad.Kill() }
+}
 
 foreach ($pad in $notepad, $second) { if (-not $pad.HasExited) { $pad.Kill() } }
 if ($script:failed) { exit 1 }

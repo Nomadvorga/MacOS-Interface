@@ -5,6 +5,7 @@
 mod apps;
 #[cfg(windows)]
 mod bar;
+mod board;
 #[cfg(windows)]
 mod dock;
 #[cfg(windows)]
@@ -14,7 +15,11 @@ mod flight;
 mod glass;
 #[cfg(windows)]
 mod language;
+#[cfg(windows)]
+mod launch;
 mod layout;
+#[cfg(windows)]
+mod mission;
 #[cfg(windows)]
 mod motion;
 #[cfg(windows)]
@@ -26,6 +31,7 @@ mod scene;
 #[cfg(windows)]
 mod settings;
 mod shade;
+mod spread;
 #[cfg(windows)]
 mod taskbar;
 #[cfg(windows)]

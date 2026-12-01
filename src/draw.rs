@@ -471,4 +471,88 @@ impl Painter {
         })?;
         Ok((brush, width, height))
     }
+
+    /// Launchpad's tile: nine coloured squares on a dark plate.
+    pub unsafe fn launchpad(&self, side: f32) -> Result<CompositionSurfaceBrush> {
+        const COLOURS: [(f32, f32, f32); 9] = [
+            (1.00, 0.27, 0.23),
+            (1.00, 0.62, 0.04),
+            (1.00, 0.84, 0.04),
+            (0.19, 0.82, 0.35),
+            (0.39, 0.82, 1.00),
+            (0.04, 0.52, 1.00),
+            (0.37, 0.36, 0.90),
+            (0.75, 0.35, 0.95),
+            (1.00, 0.22, 0.37),
+        ];
+        self.picture(side, side, |context| {
+            let inset = side * 0.07;
+            let plate = rounded(inset, inset, side - inset, side - inset, (side - 2.0 * inset) * 0.225);
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: colour(0.40, 0.42, 0.47, 1.0) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: colour(0.15, 0.16, 0.19, 1.0) },
+            ];
+            let target: &ID2D1RenderTarget = context;
+            let fade = target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let grey = context.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { X: 0.0, Y: inset },
+                    endPoint: Vector2 { X: 0.0, Y: side - inset },
+                },
+                None,
+                &fade,
+            )?;
+            context.FillRoundedRectangle(&plate, &grey);
+
+            let grid = side * 0.54;
+            let gap = grid * 0.11;
+            let pane = (grid - 2.0 * gap) / 3.0;
+            let origin = (side - grid) / 2.0;
+            for (index, (red, green, blue)) in COLOURS.into_iter().enumerate() {
+                let left = origin + (index % 3) as f32 * (pane + gap);
+                let top = origin + (index / 3) as f32 * (pane + gap);
+                let ink = context.CreateSolidColorBrush(&colour(red, green, blue, 1.0), None)?;
+                context.FillRoundedRectangle(&rounded(left, top, left + pane, top + pane, pane * 0.3), &ink);
+            }
+            Ok(())
+        })
+    }
+
+    /// A rounded frame in the Mac's blue, to be stretched by its middle
+    /// around whatever is chosen. `radius` is that of its inner edge.
+    pub unsafe fn outline(&self, radius: f32, stroke: f32) -> Result<CompositionSurfaceBrush> {
+        let side = 2.0 * (radius + stroke) + 2.0;
+        self.picture(side, side, |context| {
+            let ink = context.CreateSolidColorBrush(&colour(0.04, 0.52, 1.0, 1.0), None)?;
+            let half = stroke / 2.0;
+            let frame = rounded(half, half, side - half, side - half, radius + half);
+            context.DrawRoundedRectangle(&frame, &ink, stroke, None);
+            Ok(())
+        })
+    }
+
+    /// A magnifying glass, the sign for searching.
+    pub unsafe fn magnifier(&self, side: f32, shade: f32) -> Result<CompositionSurfaceBrush> {
+        self.picture(side, side, |context| {
+            let ink = context.CreateSolidColorBrush(&colour(shade, shade, shade, 0.92), None)?;
+            let stroke = (side * 0.11).max(1.0);
+            let radius = side * 0.31;
+            let middle = stroke / 2.0 + radius;
+            context.DrawEllipse(
+                &D2D1_ELLIPSE { point: Vector2 { X: middle, Y: middle }, radiusX: radius, radiusY: radius },
+                &ink,
+                stroke,
+                None,
+            );
+            let from = middle + radius * 0.74;
+            context.DrawLine(
+                Vector2 { X: from, Y: from },
+                Vector2 { X: side - stroke / 2.0, Y: side - stroke / 2.0 },
+                &ink,
+                stroke * 1.15,
+                None,
+            );
+            Ok(())
+        })
+    }
 }

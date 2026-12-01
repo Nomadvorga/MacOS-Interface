@@ -215,7 +215,7 @@ fn area(rect: RECT) -> Area {
 
 /// What can be seen of a window on the screen, without the unseen border
 /// Windows keeps around it for resizing.
-unsafe fn frame_of(hwnd: HWND) -> Option<Area> {
+pub(crate) unsafe fn frame_of(hwnd: HWND) -> Option<Area> {
     let mut frame = RECT::default();
     DwmGetWindowAttribute(
         hwnd,

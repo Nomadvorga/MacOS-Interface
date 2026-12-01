@@ -31,13 +31,15 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetDoubleClickTime, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_WIN, TME_LEAVE, TRACKMOUSEEVENT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, ABN_FULLSCREENAPP, ABN_POSCHANGED, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
     NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, GetWindowThreadProcessId, TranslateMessage, WM_COMMAND, WM_HOTKEY,
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMessageW, KillTimer,
     IsWindow, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
@@ -58,6 +60,8 @@ use crate::bar::{self, Bar, Spot};
 use crate::draw::Painter;
 use crate::flight::Area;
 use crate::language;
+use crate::launch;
+use crate::mission;
 use crate::motion;
 use crate::peek::{self, Hit, Peek};
 use crate::layout::{self, Kind, Plan, Style};
@@ -76,6 +80,15 @@ const WM_BAR: u32 = WM_APP + 2;
 const WM_REPAINT: u32 = WM_APP + 3;
 /// The notification area's icons changed.
 const WM_ICONS: u32 = WM_APP + 4;
+/// Another copy of the program asks this one to show something: `SHOW_`.
+const WM_SHOW: u32 = WM_APP + 5;
+const SHOW_LAUNCHPAD: usize = 1;
+const SHOW_MISSION: usize = 2;
+/// The keys that open Launchpad from anywhere: Alt and Space, where a
+/// Mac has Command and Space. And those for Mission Control: Control,
+/// Windows and Up, where a Mac has Control and Up.
+const KEYS_LAUNCHPAD: i32 = 1;
+const KEYS_MISSION: i32 = 2;
 const TRAY_ID: u32 = 1;
 /// Sent when the pointer leaves the window, once asked for.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -131,6 +144,21 @@ const CMD_RESTART: usize = 24;
 const CMD_SHUT_DOWN: usize = 25;
 const CMD_HIDE: usize = 26;
 const CMD_KEYBOARD: usize = 27;
+const CMD_MISSION: usize = 28;
+const CMD_NEW: usize = 30;
+const CMD_CLOSE_WINDOW: usize = 31;
+const CMD_UNDO: usize = 32;
+const CMD_REDO: usize = 33;
+const CMD_CUT: usize = 34;
+const CMD_COPY: usize = 35;
+const CMD_PASTE: usize = 36;
+const CMD_ALL: usize = 37;
+const CMD_FULL_SCREEN: usize = 38;
+const CMD_MINIMIZE: usize = 39;
+const CMD_ZOOM: usize = 40;
+/// Keys the menus press for the user.
+const KEY_CONTROL: u16 = 0x11;
+const KEY_F11: u16 = 0x7A;
 /// The first of the keyboard's languages in their menu.
 const CMD_LANGUAGE: usize = 300;
 /// How long after asking programs for their notification-area icons the
@@ -148,12 +176,14 @@ const LONGEST_TITLE: usize = 60;
 const LEFT_BUTTON: usize = 1;
 
 const START_KEY: &str = "start";
+const LAUNCHPAD_KEY: &str = "launchpad";
 const DIVIDER_KEY: &str = "divider";
 const BIN_KEY: &str = "bin";
 
 #[derive(Clone, Copy, PartialEq)]
 enum What {
     Start,
+    Launchpad,
     App,
     Divider,
     Bin,
@@ -171,6 +201,19 @@ struct Item {
     windows: Vec<HWND>,
 }
 
+/// A menu in the menu bar, after the name of the app in front.
+#[derive(Clone, Copy, PartialEq)]
+enum Menu {
+    /// One of the app's own, by its place in the app's menu bar.
+    Own(usize),
+    /// Those every app gets here, as every app on a Mac has them. The
+    /// first three stand in for an app that has no menu bar of its own.
+    File,
+    Edit,
+    View,
+    Window,
+}
+
 /// An icon the user is moving along the row.
 struct Drag {
     key: String,
@@ -185,11 +228,19 @@ struct Drag {
 enum Then {
     /// A menu at the pointer: above it, or below when `true`.
     Menu(HMENU, bool),
+    /// A copy of one of this window's own menus, hanging from the menu
+    /// bar at this place; what is chosen goes to the window.
+    OwnMenu(HMENU, HWND, Option<i32>),
+    /// These keys, pressed together in this window.
+    Keys(HWND, Vec<u16>),
+    Zoom(HWND),
     Open(String),
     Forward(HWND),
     Minimize(Vec<HWND>),
     Close(Vec<HWND>),
     StartMenu,
+    Launchpad,
+    MissionControl,
     /// The Windows key together with this one.
     WindowsKey(u8),
     /// A click on a notification-area icon; `true` for the right button,
@@ -215,8 +266,11 @@ struct Dock {
     scene: Scene,
     /// The menu bar along the top, when the user wants one.
     bar: Option<Bar>,
-    /// The app in front, by its key.
+    /// The app in front, by its key, its window in front, and the menus
+    /// the menu bar shows for it.
     front: Option<String>,
+    front_window: HWND,
+    menus: Vec<Menu>,
     /// The row of window previews, once it has been needed.
     peek: Option<Peek>,
     /// The app whose windows it shows now, by its key.
@@ -281,6 +335,19 @@ pub fn run() -> Result<()> {
         if arguments.iter().any(|argument| argument == "--quit") {
             if let Ok(running) = FindWindowW(CLASS, None) {
                 let _ = PostMessageW(Some(running), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return Ok(());
+        }
+        // Asks the dock that is running to show something.
+        let show = [("--launchpad", SHOW_LAUNCHPAD), ("--mission-control", SHOW_MISSION)];
+        if let Some((_, what)) = show.iter().find(|(name, _)| arguments.iter().any(|argument| argument == name)) {
+            if let Ok(running) = FindWindowW(CLASS, None) {
+                // What it shows takes the keyboard, which only the program
+                // in use may hand over.
+                let mut process = 0u32;
+                GetWindowThreadProcessId(running, Some(&mut process));
+                let _ = AllowSetForegroundWindow(process);
+                let _ = PostMessageW(Some(running), WM_SHOW, WPARAM(*what), LPARAM(0));
             }
             return Ok(());
         }
@@ -365,6 +432,8 @@ pub fn run() -> Result<()> {
             scene,
             bar: None,
             front: None,
+            front_window: HWND::default(),
+            menus: Vec::new(),
             peek: None,
             peeking: None,
             seen: Vec::new(),
@@ -421,9 +490,16 @@ pub fn run() -> Result<()> {
 
         let _ = RegisterShellHookWindow(hwnd);
         add_tray_icon(hwnd);
+        if settings::keys() {
+            // Fails if another program has the keys, which then keeps them.
+            let _ = RegisterHotKey(Some(hwnd), KEYS_LAUNCHPAD, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32);
+            let _ = RegisterHotKey(Some(hwnd), KEYS_MISSION, MOD_CONTROL | MOD_WIN | MOD_NOREPEAT, VK_UP.0 as u32);
+        }
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            // Makes letters of key presses, for Launchpad's search line.
+            let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
@@ -437,7 +513,7 @@ pub fn report_error(error: &windows::core::Error) {
     unsafe { taskbar::show() };
 }
 
-fn note(text: &str) {
+pub(crate) fn note(text: &str) {
     let Ok(program) = std::env::current_exe() else { return };
     let file = std::fs::OpenOptions::new().create(true).append(true).open(program.with_file_name(ERROR_FILE));
     if let Ok(mut file) = file {
@@ -446,7 +522,7 @@ fn note(text: &str) {
 }
 
 /// Keeps going after something in the scene failed, but leaves a note.
-fn tried(done: Result<()>) {
+pub(crate) fn tried(done: Result<()>) {
     if let Err(error) = done {
         note(&format!("{error:?}"));
     }
@@ -580,7 +656,10 @@ impl Dock {
             pinned: true,
             windows: Vec::new(),
         };
-        let mut items = vec![special(START_KEY, What::Start, "Start")];
+        let mut items = vec![
+            special(START_KEY, What::Start, "Start"),
+            special(LAUNCHPAD_KEY, What::Launchpad, "Launchpad"),
+        ];
         for (id, key) in self.pins.clone() {
             let windows = key
                 .as_ref()
@@ -640,10 +719,15 @@ impl Dock {
         // The menu bar names the app in front.
         let front = GetForegroundWindow();
         let in_front = self.items.iter().find(|item| item.windows.contains(&front));
-        // While one of the dock's own menus is open the app stays the same.
-        let menu = front == self.hwnd || self.bar.as_ref().is_some_and(|bar| bar.window() == front);
+        // While one of the dock's own menus is open, or Launchpad, the app
+        // stays the same.
+        let menu = front == self.hwnd
+            || self.bar.as_ref().is_some_and(|bar| bar.window() == front)
+            || launch::window() == Some(front)
+            || mission::window() == Some(front);
         if !menu {
             self.front = in_front.map(|item| item.key.clone());
+            self.front_window = if in_front.is_some() { front } else { HWND::default() };
         }
         if let Some(bar) = self.bar.as_mut().filter(|_| !menu) {
             let name = match in_front {
@@ -652,6 +736,21 @@ impl Dock {
                 None => "Desktop",
             };
             tried(bar.app(name));
+            // The app's own menus if its window has a menu bar, or else
+            // the ones every app has; then the one for its windows.
+            let mut titles = Vec::new();
+            self.menus.clear();
+            if in_front.is_some() {
+                titles = apps::menu_titles(front);
+                self.menus.extend((0..titles.len()).map(Menu::Own));
+                if titles.is_empty() {
+                    titles.extend(["File", "Edit", "View"].map(String::from));
+                    self.menus.extend([Menu::File, Menu::Edit, Menu::View]);
+                }
+                titles.push("Window".to_string());
+                self.menus.push(Menu::Window);
+            }
+            tried(bar.menus(&titles));
         }
         if !menu {
             self.language();
@@ -728,6 +827,7 @@ impl Dock {
                 key: &item.key,
                 art: match item.what {
                     What::Start => Art::Start,
+                    What::Launchpad => Art::Launchpad,
                     What::Divider => Art::Divider,
                     What::App | What::Bin => Art::Shell(&item.id),
                 },
@@ -1007,6 +1107,7 @@ impl Dock {
         let item = self.items.get(index)?;
         match item.what {
             What::Start => Some(Then::StartMenu),
+            What::Launchpad => Some(Then::Launchpad),
             What::Divider => None,
             What::Bin => Some(Then::Open(item.id.clone())),
             What::App if item.windows.is_empty() => self.open(index),
@@ -1087,6 +1188,10 @@ impl Dock {
                 add(menu, MF_STRING, CMD_OPEN, "Open Start");
                 line(menu);
             }
+            Some(What::Launchpad) => {
+                add(menu, MF_STRING, CMD_OPEN, "Open Launchpad");
+                line(menu);
+            }
             _ => {}
         }
 
@@ -1096,6 +1201,7 @@ impl Dock {
         add(menu, MF_STRING, CMD_MAGNIFY, if magnified { "Turn Magnification Off" } else { "Turn Magnification On" });
         add(menu, MF_STRING, CMD_SETTINGS, "Dock Settings…");
         line(menu);
+        add(menu, MF_STRING, CMD_MISSION, "Mission Control");
         add(menu, MF_STRING, CMD_TASKS, "Task Manager");
         add(menu, MF_STRING, CMD_QUIT, "Quit MacOS Interface");
         menu
@@ -1108,6 +1214,7 @@ impl Dock {
         match command {
             CMD_OPEN => match self.items.get(index?)?.what {
                 What::Start => return Some(Then::StartMenu),
+                What::Launchpad => return Some(Then::Launchpad),
                 What::Bin => return Some(Then::Open(apps::BIN.to_string())),
                 _ => return self.open(index?),
             },
@@ -1131,6 +1238,23 @@ impl Dock {
             CMD_SETTINGS => return Some(Then::Settings(self.values(), self.dark, self.scale)),
             CMD_QUIT => return Some(Then::Quit),
             CMD_TASKS => return Some(Then::Open("taskmgr.exe".to_string())),
+            CMD_MISSION => return Some(Then::MissionControl),
+            CMD_CLOSE_WINDOW => return Some(Then::Close(vec![self.front_window])),
+            CMD_MINIMIZE => return Some(Then::Minimize(vec![self.front_window])),
+            CMD_ZOOM => return Some(Then::Zoom(self.front_window)),
+            CMD_NEW | CMD_UNDO | CMD_REDO | CMD_CUT | CMD_COPY | CMD_PASTE | CMD_ALL | CMD_FULL_SCREEN => {
+                let keys = match command {
+                    CMD_FULL_SCREEN => vec![KEY_F11],
+                    CMD_NEW => vec![KEY_CONTROL, b'N' as u16],
+                    CMD_UNDO => vec![KEY_CONTROL, b'Z' as u16],
+                    CMD_REDO => vec![KEY_CONTROL, b'Y' as u16],
+                    CMD_CUT => vec![KEY_CONTROL, b'X' as u16],
+                    CMD_COPY => vec![KEY_CONTROL, b'C' as u16],
+                    CMD_PASTE => vec![KEY_CONTROL, b'V' as u16],
+                    _ => vec![KEY_CONTROL, b'A' as u16],
+                };
+                return Some(Then::Keys(self.front_window, keys));
+            }
             CMD_ABOUT => return Some(Then::Open("ms-settings:about".to_string())),
             CMD_SYSTEM => return Some(Then::Open("ms-settings:".to_string())),
             CMD_LOCK => return Some(Then::Lock),
@@ -1216,6 +1340,7 @@ impl Dock {
         line();
         add(CMD_SYSTEM, "System Settings…");
         add(CMD_SETTINGS, "Dock Settings…");
+        add(CMD_MISSION, "Mission Control");
         add(CMD_TASKS, "Task Manager");
         line();
         add(CMD_LOCK, "Lock Screen");
@@ -1234,6 +1359,61 @@ impl Dock {
         self.menu_for = Some(item.key.clone());
         self.menu_open = true;
         Some(menu)
+    }
+
+    /// One of the menus after the app's name in the menu bar.
+    unsafe fn bar_menu(&mut self, index: usize) -> Option<Then> {
+        let window = self.front_window;
+        let at = self.bar.as_ref().and_then(|bar| bar.menu_at(index));
+        let menu = *self.menus.get(index)?;
+        if let Menu::Own(part) = menu {
+            self.menu_open = true;
+            return Some(Then::OwnMenu(apps::menu_copy(window, part)?, window, at));
+        }
+        let item = self.items.iter().find(|item| Some(&item.key) == self.front.as_ref())?;
+        let popup = CreatePopupMenu().ok()?;
+        let add = |flags, command: usize, text: &str| {
+            let _ = AppendMenuW(popup, flags, command, &HSTRING::from(text));
+        };
+        let line = || {
+            let _ = AppendMenuW(popup, MF_SEPARATOR, 0, PCWSTR::null());
+        };
+        match menu {
+            Menu::File => {
+                add(MF_STRING, CMD_NEW, "New Window\tCtrl+N");
+                line();
+                add(MF_STRING, CMD_CLOSE_WINDOW, "Close Window\tAlt+F4");
+            }
+            Menu::Edit => {
+                add(MF_STRING, CMD_UNDO, "Undo\tCtrl+Z");
+                add(MF_STRING, CMD_REDO, "Redo\tCtrl+Y");
+                line();
+                add(MF_STRING, CMD_CUT, "Cut\tCtrl+X");
+                add(MF_STRING, CMD_COPY, "Copy\tCtrl+C");
+                add(MF_STRING, CMD_PASTE, "Paste\tCtrl+V");
+                add(MF_STRING, CMD_ALL, "Select All\tCtrl+A");
+            }
+            Menu::View => add(MF_STRING, CMD_FULL_SCREEN, "Enter Full Screen\tF11"),
+            _ => {
+                add(MF_STRING, CMD_MINIMIZE, "Minimize");
+                add(MF_STRING, CMD_ZOOM, "Zoom");
+                line();
+                // The app's windows, to pick one; the one in front is ticked.
+                self.menu_windows = item.windows.clone();
+                for (index, &other) in item.windows.iter().enumerate() {
+                    let mut title = apps::title(other);
+                    if title.chars().count() > LONGEST_TITLE {
+                        title = title.chars().take(LONGEST_TITLE).collect::<String>() + "…";
+                    }
+                    add(if other == window { MF_CHECKED } else { MF_STRING }, CMD_WINDOW + index, &title);
+                }
+                line();
+                add(MF_STRING, CMD_MISSION, "Mission Control");
+            }
+        }
+        self.menu_for = Some(item.key.clone());
+        self.menu_open = true;
+        Some(Then::Menu(popup, true))
     }
 
     /// Shows in the menu bar which language the app in front types in.
@@ -1294,6 +1474,7 @@ impl Dock {
                 return match self.bar.as_ref()?.spot(x)? {
                     Spot::Mark => Some(Then::Menu(self.system_menu(), true)),
                     Spot::App => Some(Then::Menu(self.front_menu()?, true)),
+                    Spot::Menu(index) => self.bar_menu(index),
                     Spot::Icon(key) => {
                         // Two clicks in quick succession are a double click.
                         let quick = Duration::from_millis(GetDoubleClickTime() as u64);
@@ -1446,6 +1627,8 @@ impl Dock {
         };
         tried(painter.tell_when_lost(self.hwnd, WM_REPAINT));
         self.painter = painter.clone();
+        launch::discard();
+        mission::discard();
         self.unpeek();
         if let Some(peek) = &mut self.peek {
             peek.repaint(painter.clone());
@@ -1575,6 +1758,10 @@ impl Dock {
                 }
             }
             WM_REPAINT => self.repaint(),
+            WM_HOTKEY if wparam.0 as i32 == KEYS_LAUNCHPAD => return Some(Then::Launchpad),
+            WM_SHOW if wparam.0 == SHOW_LAUNCHPAD => return Some(Then::Launchpad),
+            WM_HOTKEY if wparam.0 as i32 == KEYS_MISSION => return Some(Then::MissionControl),
+            WM_SHOW if wparam.0 == SHOW_MISSION => return Some(Then::MissionControl),
             WM_ICONS => {
                 if let Some(bar) = &mut self.bar {
                     tried(bar.icons(&tray::shown()));
@@ -1612,8 +1799,12 @@ impl Dock {
     }
 
     unsafe fn shut_down(&mut self) {
+        let _ = UnregisterHotKey(Some(self.hwnd), KEYS_LAUNCHPAD);
+        let _ = UnregisterHotKey(Some(self.hwnd), KEYS_MISSION);
         motion::stop();
         prefs::close();
+        launch::discard();
+        mission::discard();
         self.unpeek();
         if let Some(peek) = self.peek.take() {
             peek.close();
@@ -1716,6 +1907,40 @@ unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
             }
             return then;
         }
+        Then::OwnMenu(menu, window, at) => {
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            if let Some(bar) = with_dock(|dock| dock.bar.as_ref().and_then(|bar| bar.place())).flatten() {
+                cursor.y = bar.bottom;
+            }
+            let _ = SetForegroundWindow(hwnd);
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY | TPM_TOPALIGN,
+                at.unwrap_or(cursor.x),
+                cursor.y,
+                None,
+                hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            with_dock(|dock| dock.menu_open = false);
+            if IsWindow(Some(window)).as_bool() {
+                let _ = SetForegroundWindow(window);
+                // The window hears what was chosen as if from its own menu.
+                if command.0 != 0 {
+                    let _ = PostMessageW(Some(window), WM_COMMAND, WPARAM(command.0 as usize), LPARAM(0));
+                }
+            }
+        }
+        Then::Keys(window, keys) => {
+            if IsWindow(Some(window)).as_bool() {
+                let _ = SetForegroundWindow(window);
+                apps::press(&keys);
+            }
+        }
+        Then::Zoom(window) => apps::zoom(window),
         Then::Open(id) => apps::start(&id),
         Then::Forward(window) => {
             // A window in the dock comes out of it the way it went in.
@@ -1725,6 +1950,37 @@ unsafe fn carry_out(hwnd: HWND, then: Then) -> Option<Then> {
         Then::Minimize(windows) => windows.into_iter().for_each(|window| apps::minimize(window)),
         Then::Close(windows) => windows.into_iter().for_each(|window| apps::close(window)),
         Then::StartMenu => apps::press_windows_key(None),
+        Then::Launchpad => {
+            let dock = with_dock(|dock| {
+                dock.measure();
+                let look = launch::Look { dark: dock.dark, scale: dock.scale, glass: dock.settings.glass, free: dock.free };
+                (dock.compositor.clone(), dock.painter.clone(), look)
+            });
+            if let Some((compositor, painter, look)) = dock {
+                mission::discard();
+                launch::toggle(&compositor, painter, look);
+            }
+        }
+        Then::MissionControl => {
+            let dock = with_dock(|dock| {
+                dock.measure();
+                dock.unpeek();
+                let look = mission::Look {
+                    dark: dock.dark,
+                    scale: dock.scale,
+                    screen: dock.screen,
+                    room: dock.free,
+                    above: [dock.hwnd, dock.bar.as_ref().map_or(HWND::default(), |bar| bar.window())],
+                    slow: settings::motion_slow(),
+                };
+                let windows: Vec<HWND> = dock.items.iter().flat_map(|item| item.windows.iter().copied()).collect();
+                (dock.compositor.clone(), dock.painter.clone(), look, windows)
+            });
+            if let Some((compositor, painter, look, windows)) = dock {
+                launch::discard();
+                mission::toggle(&compositor, painter, look, &apps::stacked(&windows));
+            }
+        }
         Then::WindowsKey(key) => apps::press_windows_key(Some(key)),
         Then::Icon(key, right, second) => tray::click(key, right, second),
         Then::Language(window, layout) => {
@@ -1788,7 +2044,7 @@ unsafe extern "system" fn window_proc(
             return LRESULT(0);
         }
         WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_TRAY
-        | WM_BAR | WM_REPAINT | WM_ICONS | WM_TIMER | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE
+        | WM_HOTKEY | WM_SHOW | WM_BAR | WM_REPAINT | WM_ICONS | WM_TIMER | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE
         | WM_ENDSESSION => {}
         _ if message != 0 && (message == SHELL_CHANGED.get() || message == SHELL_RESTARTED.get()) => {}
         _ => return DefWindowProcW(hwnd, message, wparam, lparam),
